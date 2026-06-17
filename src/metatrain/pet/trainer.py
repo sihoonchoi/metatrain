@@ -533,7 +533,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
             # Compute train metrics if they are to be logged this epoch:
             if epoch == start_epoch or epoch % self.hypers["log_interval"] == 0:
                 finalized_train_info = train_calculator.finalize(
-                    not_per_atom=["positions_gradients"] + per_structure_targets,
+                    not_per_atom=["positions_gradients", "strain_gradients"] + per_structure_targets,
                     is_distributed=is_distributed,
                     device=device,
                 )
@@ -625,7 +625,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
 
             # Compute val metrics:
             finalized_val_info = val_calculator.finalize(
-                not_per_atom=["positions_gradients"] + per_structure_targets,
+                not_per_atom=["positions_gradients", "strain_gradients"] + per_structure_targets,
                 is_distributed=is_distributed,
                 device=device,
             )
