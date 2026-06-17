@@ -21,7 +21,7 @@ def get_gradient_units(base_unit: str, gradient_name: str, length_unit: str) -> 
     if gradient_name == "positions":
         return base_unit + "/" + length_unit
     elif gradient_name == "strain":
-        return base_unit  # strain is dimensionless
+        return base_unit + "/" + length_unit + "^3" # strain is dimensionless
     else:
         raise ValueError(f"Unknown gradient name: {gradient_name}")
 
