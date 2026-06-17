@@ -34,9 +34,9 @@ def to_external_name(
         base_name = internal_name.replace("_strain_gradients", "")
         if quantities[base_name].quantity == "energy":
             if base_name == "energy":
-                external_name = "virial"
+                external_name = "stress"
             else:
-                external_name = f"virial[{base_name}]"
+                external_name = f"stress[{base_name}]"
         else:
             external_name = internal_name
     else:
@@ -60,9 +60,9 @@ def to_internal_name(external_name: str) -> str:
     elif external_name.startswith("forces[") and external_name.endswith("]"):
         base_name = external_name[7:-1]
         internal_name = f"{base_name}_positions_gradients"
-    elif external_name == "virial":
+    elif external_name == "stress":
         internal_name = "energy_strain_gradients"
-    elif external_name.startswith("virial[") and external_name.endswith("]"):
+    elif external_name.startswith("stress[") and external_name.endswith("]"):
         base_name = external_name[7:-1]
         internal_name = f"{base_name}_strain_gradients"
     else:
