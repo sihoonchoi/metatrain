@@ -224,14 +224,14 @@ def _read_virial_stress_ase(
         values = values.reshape(-1, 3, 3, 1)
 
         if is_virial:
-            values *= -1
-        else:  # is stress
             if atoms.cell.volume == 0 and not torch.all(torch.isnan(values)).item():
                 raise ValueError(
                     f"system {i_system} has zero cell vectors. Stress can only "
                     "be used if cell is non zero."
                 )
-            values *= atoms.cell.volume
+            values /= -1 * atoms.cell.volume
+        else:  # is stress
+            values = values
 
         block = TensorBlock(
             values=values,
