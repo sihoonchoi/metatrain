@@ -426,13 +426,14 @@ class Trainer(TrainerInterface[TrainerHypers]):
         for epoch in range(start_epoch, self.hypers["num_epochs"]):
             for sampler in epoch_samplers:
                 sampler.set_epoch(epoch)
-            train_rmse_calculator = RMSEAccumulator(self.hypers["log_separate_blocks"])
-            val_rmse_calculator = RMSEAccumulator(self.hypers["log_separate_blocks"])
             if self.hypers["log_mae"]:
-                train_mae_calculator = MAEAccumulator(
+                train_calculator = MAEAccumulator(
                     self.hypers["log_separate_blocks"]
                 )
-                val_mae_calculator = MAEAccumulator(self.hypers["log_separate_blocks"])
+                val_calculator = MAEAccumulator(self.hypers["log_separate_blocks"])
+            else:
+                train_calculator = RMSEAccumulator(self.hypers["log_separate_blocks"])
+                val_calculator = RMSEAccumulator(self.hypers["log_separate_blocks"])
 
             train_loss = 0.0
             for batch in train_dataloader:
@@ -525,30 +526,17 @@ class Trainer(TrainerInterface[TrainerHypers]):
                             systems, scaled_predictions, {}
                         )
 
-                    train_rmse_calculator.update(
+                    train_calculator.update(
                         scaled_predictions, scaled_targets, extra_data
                     )
-                    if self.hypers["log_mae"]:
-                        train_mae_calculator.update(
-                            scaled_predictions, scaled_targets, extra_data
-                        )
 
             # Compute train metrics if they are to be logged this epoch:
             if epoch == start_epoch or epoch % self.hypers["log_interval"] == 0:
-                finalized_train_info = train_rmse_calculator.finalize(
+                finalized_train_info = train_calculator.finalize(
                     not_per_atom=["positions_gradients"] + per_structure_targets,
                     is_distributed=is_distributed,
                     device=device,
                 )
-                if self.hypers["log_mae"]:
-                    finalized_train_info.update(
-                        train_mae_calculator.finalize(
-                            not_per_atom=["positions_gradients"]
-                            + per_structure_targets,
-                            is_distributed=is_distributed,
-                            device=device,
-                        )
-                    )
 
             with torch.set_grad_enabled(
                 any(target_info.gradients for target_info in train_targets.values())
@@ -631,28 +619,16 @@ class Trainer(TrainerInterface[TrainerHypers]):
                             systems, scaled_predictions, {}
                         )
 
-                    val_rmse_calculator.update(
+                    val_calculator.update(
                         scaled_predictions, scaled_targets, extra_data
                     )
-                    if self.hypers["log_mae"]:
-                        val_mae_calculator.update(
-                            scaled_predictions, scaled_targets, extra_data
-                        )
 
             # Compute val metrics:
-            finalized_val_info = val_rmse_calculator.finalize(
+            finalized_val_info = val_calculator.finalize(
                 not_per_atom=["positions_gradients"] + per_structure_targets,
                 is_distributed=is_distributed,
                 device=device,
             )
-            if self.hypers["log_mae"]:
-                finalized_val_info.update(
-                    val_mae_calculator.finalize(
-                        not_per_atom=["positions_gradients"] + per_structure_targets,
-                        is_distributed=is_distributed,
-                        device=device,
-                    )
-                )
 
             # Now we log the information:
             if epoch == start_epoch or epoch % self.hypers["log_interval"] == 0:
