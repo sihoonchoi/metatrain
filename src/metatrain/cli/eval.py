@@ -249,9 +249,10 @@ def _eval_targets(
         writer.finish()
 
     # Finalize metrics and log
-    rmse_vals = rmse_acc.finalize(not_per_atom=["positions_gradients", "strain_gradients"])
+    # rmse_vals = rmse_acc.finalize(not_per_atom=["positions_gradients", "strain_gradients"])
+    # metrics = {**rmse_vals, **mae_vals}
     mae_vals = mae_acc.finalize(not_per_atom=["positions_gradients", "strain_gradients"])
-    metrics = {**rmse_vals, **mae_vals}
+    metrics = {**mae_vals}
     metric_logger = MetricLogger(
         log_obj=logger, dataset_info=model.capabilities(), initial_metrics=metrics
     )
