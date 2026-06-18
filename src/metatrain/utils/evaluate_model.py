@@ -117,7 +117,7 @@ def evaluate_model(
             )
             new_block.add_gradient(
                 "strain",
-                _strain_gradients_to_block(gradients[len(systems) :] / torch.abs(torch.linalg.det([system.cell for system in systems]))),
+                _strain_gradients_to_block([g / torch.abs(torch.linalg.det(system.cell)) for g, system in zip(gradients[len(systems) :], systems)]),
             )
             new_energy_tensor_map = TensorMap(
                 keys=old_energy_tensor_map.keys,
@@ -148,7 +148,7 @@ def evaluate_model(
             )
             old_energy_tensor_map = model_outputs[energy_target]
             new_block = old_energy_tensor_map.block().copy(deep=False)
-            new_block.add_gradient("strain", _strain_gradients_to_block(gradients) / torch.abs(torch.linalg.det([system.cell for system in systems])))
+            new_block.add_gradient("strain", [g / torch.abs(torch.linalg.det(system.cell)) for g, system in zip(_strain_gradients_to_block(gradients), systems)])
             new_energy_tensor_map = TensorMap(
                 keys=old_energy_tensor_map.keys,
                 blocks=[new_block],
@@ -220,7 +220,7 @@ def _strain_gradients_to_block(gradients_list: List[torch.Tensor]) -> TensorBloc
     # unsqueeze for the property dimension
 
     samples = Labels(
-        names=["sample", "atom"],
+        names=["sample"],
         values=torch.arange(len(gradients_list)).unsqueeze(-1),
         assume_unique=True,
     )
