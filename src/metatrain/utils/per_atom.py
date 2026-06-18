@@ -71,6 +71,8 @@ def divide_by_num_atoms(tensor_map: TensorMap, num_atoms: torch.Tensor) -> Tenso
             for gradient_name, gradient in block.gradients():
                 if "atom" in gradient.samples.names:
                     new_gradient = gradient.copy(deep=False)
+                elif len(gradient.components) and "xyz_1" in gradient.components[0].names:
+                    new_gradient = gradient.copy(deep=False)
                 else:
                     values = gradient.values / num_atoms.view(
                         -1, *[1] * (len(gradient.values.shape) - 1)
