@@ -15,7 +15,8 @@ from ..conftest import MODEL_HYPERS, RESOURCES_PATH
 
 @pytest.mark.parametrize("training", [True, False])
 @pytest.mark.parametrize("exported", [True, False])
-def test_evaluate_model(training, exported):
+@pytest.mark.parametrize("positions_gradients", [True, False])
+def test_evaluate_model(training, exported, positions_gradients):
     """Test that the evaluate_model function works as intended."""
 
     systems = read_systems(RESOURCES_PATH / "carbon_reduced_100.xyz")[:2]
@@ -28,7 +29,7 @@ def test_evaluate_model(training, exported):
         "energy": get_energy_target_info(
             "energy",
             {"unit": "eV"},
-            add_position_gradients=True,
+            add_position_gradients=positions_gradients,
             add_strain_gradients=True,
         )
     }
@@ -54,12 +55,11 @@ def test_evaluate_model(training, exported):
 
     assert isinstance(outputs, dict)
     assert "energy" in outputs
-    assert "positions" in outputs["energy"].block().gradients_list()
-    assert "strain" in outputs["energy"].block().gradients_list()
-
-    if training:
-        assert outputs["energy"].block().gradient("positions").values.requires_grad
-        assert outputs["energy"].block().gradient("strain").values.requires_grad
-    else:
-        assert not outputs["energy"].block().gradient("positions").values.requires_grad
-        assert not outputs["energy"].block().gradient("strain").values.requires_grad
+    block = outputs["energy"].block()
+    assert ("positions" in block.gradients_list()) == positions_gradients
+    if positions_gradients:
+        assert block.gradient("positions").values.requires_grad == training
+    assert "strain" in block.gradients_list()
+    stress = block.gradient("strain").values
+    assert torch.isfinite(stress).all()
+    assert stress.requires_grad == training

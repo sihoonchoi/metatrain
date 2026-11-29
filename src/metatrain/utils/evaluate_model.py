@@ -116,7 +116,7 @@ def evaluate_model(
             )
             new_block.add_gradient(
                 "strain",
-                _strain_gradients_to_block([g / torch.abs(torch.linalg.det(system.cell)) for g, system in zip(gradients[len(systems) :], systems)]),
+                _strain_gradients_to_stress_block(gradients[len(systems) :], systems),
             )
             new_energy_tensor_map = TensorMap(
                 keys=old_energy_tensor_map.keys,
@@ -147,7 +147,9 @@ def evaluate_model(
             )
             old_energy_tensor_map = model_outputs[energy_target]
             new_block = old_energy_tensor_map.block().copy(deep=False)
-            new_block.add_gradient("strain", [g / torch.abs(torch.linalg.det(system.cell)) for g, system in zip(_strain_gradients_to_block(gradients), systems)])
+            new_block.add_gradient(
+                "strain", _strain_gradients_to_stress_block(gradients, systems)
+            )
             new_energy_tensor_map = TensorMap(
                 keys=old_energy_tensor_map.keys,
                 blocks=[new_block],
@@ -208,18 +210,25 @@ def _position_gradients_to_block(
     )
 
 
-def _strain_gradients_to_block(
+def _strain_gradients_to_stress_block(
     gradients_list: Union[List[torch.Tensor], Tuple[torch.Tensor, ...]],
+    systems: List[System],
 ) -> TensorBlock:
     """
-    Convert a list or tuple of strain gradients to a `TensorBlock`
-    which can act as a gradient block to an energy block.
+    Divide strain gradients by cell volume and return a stress gradient block.
 
     :param gradients_list: List or tuple of strain gradient tensors.
-    :return: A TensorBlock with the strain gradients.
+    :param systems: The systems corresponding to the strain gradients.
+    :return: A TensorBlock with the stress values.
     """
 
-    gradients = torch.stack(gradients_list, dim=0).unsqueeze(-1)
+    # Treat cell volumes as constants so stress conversion preserves the
+    # gradient tracking of the computed strain derivatives.
+    stress = [
+        gradient / torch.linalg.det(system.cell.detach()).abs()
+        for gradient, system in zip(gradients_list, systems, strict=True)
+    ]
+    gradients = torch.stack(stress, dim=0).unsqueeze(-1)
     # unsqueeze for the property dimension
 
     samples = Labels(
