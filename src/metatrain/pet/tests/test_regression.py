@@ -60,7 +60,7 @@ def test_regression_init():
 
     output = model(
         systems,
-        {"mtt::U0": ModelOutput(quantity="energy", unit="", sample_kind="system")},
+        {"mtt::U0": ModelOutput(unit="", sample_kind="system")},
     )
 
     expected_output = torch.tensor(
@@ -111,7 +111,7 @@ def test_regression_energies_forces_train(device):
     targets, target_info_dict = read_targets(OmegaConf.create(conf))
     targets = {"energy": targets["energy"]}
     dataset = Dataset.from_dict({"system": systems, "energy": targets["energy"]})
-    hypers = DEFAULT_HYPERS.copy()
+    hypers = copy.deepcopy(DEFAULT_HYPERS)
     hypers["training"]["num_epochs"] = 2
     hypers["training"]["num_workers"] = 0  # for reproducibility
     hypers["training"]["scheduler_patience"] = 1
@@ -127,8 +127,8 @@ def test_regression_energies_forces_train(device):
     dataset_info = DatasetInfo(
         length_unit="Angstrom", atomic_types=[6], targets=target_info_dict
     )
-    model = PET(MODEL_HYPERS, dataset_info)
     trainer = Trainer(hypers["training"])
+    model = trainer.setup(MODEL_HYPERS, dataset_info)
     trainer.train(
         model=model,
         dtype=torch.float32,
@@ -149,17 +149,17 @@ def test_regression_energies_forces_train(device):
 
     expected_output = torch.tensor(
         [
-            [23.681182861328],
-            [24.079591751099],
-            [23.690107345581],
-            [24.619163513184],
-            [24.360023498535],
+            [2.834523200989],
+            [2.889579772949],
+            [2.844763517380],
+            [2.930688142776],
+            [2.906363964081],
         ],
         device=device,
     )
 
     expected_gradients_output = torch.tensor(
-        [0.141418337822, 0.238168984652, -0.696541965008], device=device
+        [0.010128222406, 0.041045747697, -0.090314909816], device=device
     )
 
     # if you need to change the hardcoded values:
@@ -283,8 +283,8 @@ def test_regression_energy_non_conservative_stress(batch_size):
 
     model_hypers = copy.deepcopy(MODEL_HYPERS)
     model_hypers["zbl"] = False
-    model = PET(model_hypers, dataset_info)
     trainer = Trainer(hypers["training"])
+    model = trainer.setup(model_hypers, dataset_info)
     # num_epochs=0 keeps this test focused on pre-training scaler fitting.
     trainer.train(
         model=model,
@@ -307,30 +307,30 @@ def test_regression_energy_non_conservative_stress(batch_size):
     outputs = model(
         eval_systems,
         {
-            "energy": ModelOutput(quantity="energy", unit="", sample_kind="system"),
+            "energy": ModelOutput(unit="", sample_kind="system"),
             "non_conservative_stress": ModelOutput(sample_kind="system"),
         },
     )
     energy_output = outputs["energy"].block().values
     stress_output = outputs["non_conservative_stress"].block().values
 
-    expected_energy_scale = torch.tensor(2.6457513110645907, dtype=torch.float64)
-    expected_stress_scale = torch.tensor(3.1622776601683795, dtype=torch.float64)
+    expected_energy_scale = torch.tensor(2.6457513110645907, dtype=torch.float32)
+    expected_stress_scale = torch.tensor(3.1622776601683795, dtype=torch.float32)
     expected_energy_output = torch.tensor(
-        [[40.56496047973633], [162.2603759765625], [0.08803563565015793]],
+        [[40.56488418579], [162.2602233887], [0.08803560584784]],
         dtype=torch.float32,
     )
     expected_stress_output = torch.tensor(
         [
             [
-                [[-37.251258850097656], [10.948074340820312], [34.96856689453125]],
-                [[10.948074340820312], [13.099261283874512], [8.543399810791016]],
-                [[34.96856689453125], [8.543399810791016], [-18.625041961669922]],
+                [[-37.251758575439], [10.947990417480], [34.968605041504]],
+                [[10.947990417480], [13.099555969238], [8.543474197388]],
+                [[34.968605041504], [8.543474197388], [-18.625331878662]],
             ],
             [
-                [[-149.29901123046875], [43.95909881591797], [140.06430053710938]],
-                [[43.95909881591797], [52.38413619995117], [34.086326599121094]],
-                [[140.06430053710938], [34.086326599121094], [-74.72312927246094]],
+                [[-149.300033569336], [43.958938598633], [140.064392089844]],
+                [[43.958938598633], [52.384735107422], [34.086452484131]],
+                [[140.064392089844], [34.086452484131], [-74.723678588867]],
             ],
             [
                 [[0.0], [0.0], [0.0]],
@@ -402,12 +402,10 @@ def test_regression_train_spherical(device):
         targets=target_info_dict,
         extra_data=extra_data_info,
     )
-    model = PET(MODEL_HYPERS, dataset_info)
-    requested_neighbor_lists = get_requested_neighbor_lists(model)
-
     hypers["training"]["num_epochs"] = 1
     hypers["training"]["num_workers"] = 0  # for reproducibility
     trainer = Trainer(hypers["training"])
+    model = trainer.setup(MODEL_HYPERS, dataset_info)
     trainer.train(
         model=model,
         dtype=torch.float32,
@@ -416,6 +414,8 @@ def test_regression_train_spherical(device):
         val_datasets=[dataset],
         checkpoint_dir=".",
     )
+
+    requested_neighbor_lists = get_requested_neighbor_lists(model)
 
     # Predict on the first five systems
     systems = [sample["system"] for sample in dataset]
@@ -426,41 +426,37 @@ def test_regression_train_spherical(device):
     ]
     output = model(
         systems,
-        {
-            "mtt::electron_density_basis": ModelOutput(
-                quantity="", unit="", sample_kind="atom"
-            )
-        },
+        {"mtt::electron_density_basis": ModelOutput(unit="", sample_kind="atom")},
     )
 
     expected_output = torch.tensor(
         [
             [
-                0.284123986959,
-                0.126270756125,
-                0.180575072765,
-                0.108671367168,
-                -0.110814586282,
-                0.319439798594,
-                -0.067747496068,
+                0.103833243251,
+                0.069846123457,
+                0.167408689857,
+                0.048254013062,
+                -0.124650284648,
+                0.303171575069,
+                -0.168893411756,
             ],
             [
-                -0.134731873870,
-                -0.264746725559,
-                0.012159131467,
-                0.079967394471,
-                -0.006167307496,
-                0.196592628956,
-                0.233094468713,
+                -0.362822860479,
+                -0.363558739424,
+                0.017610874027,
+                0.078924819827,
+                0.066195741296,
+                0.115145877004,
+                0.173804253340,
             ],
             [
-                0.221653103828,
-                -0.018727399409,
-                0.055212073028,
-                0.080021366477,
-                -0.074742250144,
-                -0.213714569807,
-                0.020445633680,
+                -0.064839750528,
+                -0.213863357902,
+                0.215947464108,
+                0.113143950701,
+                -0.066840000451,
+                -0.264434903860,
+                0.057084750384,
             ],
         ],
         device=device,

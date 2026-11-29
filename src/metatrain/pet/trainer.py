@@ -6,29 +6,39 @@ from typing import Any, Dict, List, Literal, Optional, Union, cast
 
 import torch
 from torch.optim.lr_scheduler import LambdaLR
-from torch.utils.data import DataLoader, DistributedSampler
+from torch.utils.data import DistributedSampler
 
-from metatrain.utils.abc import ModelInterface, TrainerInterface
-from metatrain.utils.additive import get_remove_additive_transform
-from metatrain.utils.augmentation import RotationalAugmenter
+from metatrain.composition import CompositionModel, train_or_load_composition_model
+from metatrain.scaler import Scaler, train_or_load_scaler
+from metatrain.utils.abc import TrainerInterface, common_upgrade_checkpoint
+from metatrain.utils.additive import ZBL, get_remove_additive_transform
+from metatrain.utils.architectures import get_default_hypers
+from metatrain.utils.augmentation import O3Augmenter
 from metatrain.utils.data import (
     CollateFn,
     CombinedDataLoader,
     Dataset,
-    MaxAtomDistributedBatchSampler,
+    DatasetInfo,
+    build_train_dataloaders,
+    build_val_dataloaders,
     get_num_workers,
     unpack_batch,
     validate_num_workers,
 )
 from metatrain.utils.data.atomic_basis_helpers import (
+    densify_atomic_basis_dataset_info,
     get_prepare_atomic_basis_targets_transform,
 )
-from metatrain.utils.distributed.batch_utils import should_skip_batch
+from metatrain.utils.data.dataset import CollateTransform
 from metatrain.utils.distributed.distributed_data_parallel import (
     DistributedDataParallel,
 )
-from metatrain.utils.distributed.slurm import initialize_slurm_nccl_process_group
+from metatrain.utils.distributed.slurm import (
+    initialize_slurm_nccl_process_group,
+    resolve_distributed,
+)
 from metatrain.utils.evaluate_model import evaluate_model
+from metatrain.utils.extenders import restart_extenders, setup_extenders
 from metatrain.utils.io import check_file_extension
 from metatrain.utils.logging import ROOT_LOGGER, MetricLogger
 from metatrain.utils.loss import LossAggregator, LossSpecification
@@ -39,12 +49,14 @@ from metatrain.utils.neighbor_lists import (
 )
 from metatrain.utils.per_atom import average_by_num_atoms
 from metatrain.utils.scaler import get_remove_scale_transform
+from metatrain.utils.system_data import get_system_data_transform
 from metatrain.utils.transfer import batch_to
+from metatrain.utils.wrapper import MetatrainModel
 
 from . import checkpoints
-from .documentation import TrainerHypers
+from .documentation import ModelHypers, TrainerHypers
 from .model import PET
-from .modules.finetuning import apply_finetuning_strategy
+from .modules.finetuning import apply_finetuning_strategy, compute_stale_targets
 
 
 def get_scheduler(
@@ -80,8 +92,11 @@ def get_scheduler(
     return scheduler
 
 
-class Trainer(TrainerInterface[TrainerHypers]):
-    __checkpoint_version__ = 13
+class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
+    __checkpoint_version__ = 16
+
+    has_new_targets: bool
+    _stale_finetune_targets: list[str]
 
     def __init__(self, hypers: TrainerHypers) -> None:
         super().__init__(hypers)
@@ -94,9 +109,163 @@ class Trainer(TrainerInterface[TrainerHypers]):
         self.best_model_state_dict: Optional[Dict[str, Any]] = None
         self.best_optimizer_state_dict: Optional[Dict[str, Any]] = None
 
+        self.has_new_targets = False
+        self._stale_finetune_targets = []
+
+    def setup(
+        self, model_hypers: ModelHypers, dataset_info: DatasetInfo
+    ) -> MetatrainModel[PET, Scaler]:
+        dense_dataset_info = densify_atomic_basis_dataset_info(dataset_info)
+
+        extenders, model_targets = setup_extenders(
+            dense_dataset_info, self.hypers["extenders"]
+        )
+
+        core_dataset_info = DatasetInfo(
+            length_unit=dense_dataset_info.length_unit,
+            atomic_types=dense_dataset_info.atomic_types,
+            targets=model_targets,
+            extra_data=dense_dataset_info.extra_data,
+        )
+
+        model = PET(hypers=model_hypers, dataset_info=core_dataset_info)
+
+        # Set up additive models
+        composition_model = CompositionModel.from_valid_targets(
+            dense_dataset_info, dense_dataset_info.atomic_types
+        )
+        additive_models = [composition_model]
+
+        # Adds the ZBL repulsion model if requested
+        if model_hypers["zbl"]:
+            zbl_targets = {
+                target_name: target_info
+                for target_name, target_info in dense_dataset_info.targets.items()
+                if ZBL.is_valid_target(target_name, target_info)
+            }
+            additive_models.append(
+                ZBL(
+                    {},
+                    dataset_info=DatasetInfo(
+                        length_unit=dense_dataset_info.length_unit,
+                        atomic_types=dense_dataset_info.atomic_types,
+                        targets=zbl_targets,
+                    ),
+                )
+            )
+        additive_models = torch.nn.ModuleList(additive_models)
+
+        # Initialize scaler
+        scaler_hypers = get_default_hypers("scaler")["model"]
+        scaler = Scaler.from_valid_targets(
+            hypers=scaler_hypers, dataset_info=dense_dataset_info
+        )
+
+        return MetatrainModel(
+            core=model,
+            additive_models=additive_models,
+            scaler=scaler,
+            extenders=extenders,
+            dataset_info=dataset_info,
+        )
+
+    def restart(
+        self,
+        model: MetatrainModel[PET, Scaler],
+        dataset_info: DatasetInfo,
+        model_hypers: ModelHypers,
+    ) -> MetatrainModel[PET, Scaler]:
+        # -------------------------------------------------
+        #        Find out what are the new targets
+        # --------------------------------------------------
+        merged_info = model.dataset_info.union(dataset_info)
+        new_targets = {
+            key: value
+            for key, value in merged_info.targets.items()
+            if key not in model.dataset_info.targets
+        }
+        self.has_new_targets = len(new_targets) > 0
+
+        # Targets that were present before this run but are not part of the current
+        # run's dataset: with a backbone-altering finetuning method (full/lora), their
+        # heads are no longer meaningful and are dropped once training starts, by
+        # ``apply_finetuning_strategy`` (which decides based on the method).
+        stale_targets = compute_stale_targets(
+            model.dataset_info.targets, dataset_info.targets
+        )
+
+        # Actual removal (if any) is deferred to ``apply_finetuning_strategy``
+        # (called later, once training starts), since ``inherit_heads`` needs these
+        # stale targets' heads to still be around to copy weights from, and only
+        # backbone-altering methods (``full``/``lora``) actually drop them.
+        self._stale_finetune_targets = stale_targets
+
+        # ------------------------------------------------------
+        #  Ask the models to restart with the new dataset info
+        # -------------------------------------------------------
+        dense_dataset_info = densify_atomic_basis_dataset_info(dataset_info)
+
+        if self.has_new_targets:
+            # Only re-run the extender setup when the targets changed;
+            # ``restart_extenders`` does not support rebuilding
+            # already-instantiated extenders.
+            extenders, model_outs, new_extenders_hypers = restart_extenders(
+                list(model.extenders),
+                dense_dataset_info,
+                self.hypers["extenders"],
+            )
+            self.hypers["extenders"] = new_extenders_hypers
+
+            model.extenders = torch.nn.ModuleList(extenders)
+            core_dataset_info = DatasetInfo(
+                length_unit=dense_dataset_info.length_unit,
+                atomic_types=dense_dataset_info.atomic_types,
+                targets=model_outs,
+                extra_data=dense_dataset_info.extra_data,
+            )
+        else:
+            core_dataset_info = DatasetInfo(
+                length_unit=dense_dataset_info.length_unit,
+                atomic_types=dense_dataset_info.atomic_types,
+                targets=model.core.dataset_info.targets,
+                extra_data=dense_dataset_info.extra_data,
+            )
+
+        comp_model_info = DatasetInfo(
+            length_unit=dense_dataset_info.length_unit,
+            atomic_types=dense_dataset_info.atomic_types,
+            targets={
+                target_name: target_info
+                for target_name, target_info in dense_dataset_info.targets.items()
+                if model.additive_models[0].is_valid_target(target_name, target_info)
+            },
+        )
+
+        scaler_info = DatasetInfo(
+            length_unit=dense_dataset_info.length_unit,
+            atomic_types=dense_dataset_info.atomic_types,
+            targets={
+                target_name: target_info
+                for target_name, target_info in dense_dataset_info.targets.items()
+                if model.scaler.is_valid_target(target_name, target_info)
+            },
+            extra_data=dense_dataset_info.extra_data,
+        )
+
+        model.restart(
+            dataset_info,
+            core_dataset_info,
+            additive_models_dataset_info=[comp_model_info]
+            + [dense_dataset_info] * (len(model.additive_models) - 1),
+            scaler_dataset_info=scaler_info,
+            model_hypers=model_hypers,
+        )
+
+        return model
+
     def train(
         self,
-        model: PET,
+        model: MetatrainModel[PET, Scaler],
         dtype: torch.dtype,
         devices: List[torch.device],
         train_datasets: List[Union[Dataset, torch.utils.data.Subset]],
@@ -105,7 +274,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
     ) -> None:
         assert dtype in PET.__supported_dtypes__
 
-        is_distributed = self.hypers["distributed"]
+        is_distributed = resolve_distributed(self.hypers.get("distributed"))
         is_finetune = self.hypers["finetune"]["read_from"] is not None
 
         if is_distributed:
@@ -134,7 +303,20 @@ class Trainer(TrainerInterface[TrainerHypers]):
         # Apply fine-tuning strategy if provided
         if is_finetune:
             assert self.hypers["finetune"]["read_from"] is not None  # for mypy
-            model = apply_finetuning_strategy(model, self.hypers["finetune"])
+            # ``inherit_heads`` is a one-time weight-copy initialization step that
+            # must only run when finetuning first starts (a fresh ``Trainer``), not
+            # again when a restart resumes an already-started finetuning run (a
+            # restarted ``Trainer`` has its ``optimizer_state_dict`` restored by
+            # ``load_checkpoint``); otherwise it would clobber the head weights
+            # trained so far with a fresh copy from the (possibly since-changed, or
+            # already stale-pruned) source target.
+            is_fresh_finetune_start = self.optimizer_state_dict is None
+            model = apply_finetuning_strategy(
+                model,
+                self.hypers["finetune"],
+                apply_inherit_heads=is_fresh_finetune_start,
+                stale_targets=self._stale_finetune_targets,
+            )
             method = self.hypers["finetune"]["method"]
             num_params = sum(p.numel() for p in model.parameters())
             num_trainable_params = sum(
@@ -147,60 +329,77 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 f"[{num_trainable_params / num_params:.2%} %]"
             )
             inherit_heads = self.hypers["finetune"]["inherit_heads"]
-            if inherit_heads:
+            if inherit_heads and is_fresh_finetune_start:
                 logging.info(
                     "Inheriting initial weights for heads and last layers for targets: "
                     f"from {list(inherit_heads.values())} to "
                     f"{list(inherit_heads.keys())}"
                 )
 
-        # Move the model to the device and dtype:
-        model.to(device=device, dtype=dtype)
-        # The additive models of PET are always in float64 (to avoid numerical errors in
-        # the composition weights, which can be very large).
-        for additive_model in model.additive_models:
-            additive_model.to(dtype=torch.float64)
-        model.scaler.to(dtype=torch.float64)
-
         # Set up transformations
         dataset_info = model.dataset_info
         train_targets = dataset_info.targets
         extra_data_info = dataset_info.extra_data
-        rotational_augmenter = RotationalAugmenter(
+        rotational_augmenter = O3Augmenter(
             target_info_dict=train_targets, extra_data_info_dict=extra_data_info
         )
         requested_neighbor_lists = get_requested_neighbor_lists(model)
         max_atoms = self.hypers["max_atoms_per_batch"]
-        # When max_atoms_per_batch is set, batches are pre-filtered by atom count at
-        # construction time, so batch_atom_bounds filtering in the collate function is
-        # not needed (and its documented behaviour is to be ignored in this mode).
-        batch_atom_bounds = (
-            None if max_atoms is not None else self.hypers["batch_atom_bounds"]
-        )
         atomic_basis_transform, atomic_basis_reverse_transform = (
-            get_prepare_atomic_basis_targets_transform(train_targets, extra_data_info)
+            get_prepare_atomic_basis_targets_transform(
+                model.dataset_info,
+                model.internal_dataset_info(),
+            )
         )
 
-        logging.info("Calculating composition weights")
-        model.additive_models[0].train_model(  # this is the composition model
-            train_datasets,
-            model.additive_models[1:],
-            self.hypers["batch_size"],
-            is_distributed,
-            self.hypers["atomic_baseline"],
-            initial_transforms=[atomic_basis_transform],
+        # Train the composition model.
+        # Before passing it to the trainer, we wrap it in a ``MetatrainModel``
+        # with the dataset_info of the raw dataset, so that the trainer
+        # can know which transforms to apply.
+        train_or_load_composition_model(
+            composition_model=MetatrainModel(
+                core=model.additive_models[0],
+                additive_models=[],
+                scaler=None,
+                dataset_info=model.dataset_info,
+            ),
+            atomic_baseline=self.hypers["atomic_baseline"],
+            train_datasets=train_datasets,
+            other_additive_models=list(model.additive_models[1:]),
+            device=device,
+            batch_size=self.hypers["batch_size"],
+            is_distributed=is_distributed,
+            checkpoint_dir=checkpoint_dir,
         )
 
         if self.hypers["scale_targets"]:
-            logging.info("Calculating scaling weights")
-            model.scaler.train_model(
-                train_datasets,
-                model.additive_models,
-                self.hypers["batch_size"],
-                is_distributed,
-                self.hypers["fixed_scaling_weights"],
-                initial_transforms=[atomic_basis_transform],
+            if isinstance(self.hypers["fixed_scaling_weights"], str) and not isinstance(
+                self.hypers["atomic_baseline"], str
+            ):
+                raise ValueError(
+                    "Can't use a checkpoint for the scaler without providing"
+                    "a checkpoint also for the composition model."
+                )
+
+            # Train the scaler.
+            # Before passing it to the trainer, we wrap it in a ``MetatrainModel``
+            # with the dataset_info of the raw dataset, so that the trainer
+            # can know which transforms to apply.
+            train_or_load_scaler(
+                scaler=MetatrainModel(
+                    core=model.scaler,
+                    additive_models=[],
+                    scaler=None,
+                    dataset_info=model.dataset_info,
+                ),
+                train_datasets=train_datasets,
+                additive_models=model.additive_models,
+                device=device,
+                batch_size=self.hypers["batch_size"],
+                is_distributed=is_distributed,
+                fixed_weights=self.hypers["fixed_scaling_weights"],
                 per_structure_targets=self.hypers["per_structure_targets"],
+                checkpoint_dir=checkpoint_dir,
             )
 
         logging.info("Setting up data loaders")
@@ -231,42 +430,61 @@ class Trainer(TrainerInterface[TrainerHypers]):
             val_samplers = [None] * len(val_datasets)
 
         # Extract additive models and scaler and move them to CPU/float64 so they
-        # can be used in the collate function
-        model.additive_models[0].weights_to(device="cpu", dtype=torch.float64)
-        additive_models = copy.deepcopy(
-            model.additive_models.to(dtype=torch.float64, device="cpu")
+        # can be used in the collate function.
+        additive_models = copy.deepcopy(model.additive_models).to(
+            dtype=torch.float64, device="cpu"
         )
-        model.additive_models.to(device)
-        model.additive_models[0].weights_to(device=device, dtype=torch.float64)
-        model.scaler.scales_to(device="cpu", dtype=torch.float64)
-        scaler = copy.deepcopy(model.scaler.to(dtype=torch.float64, device="cpu"))
-        model.scaler.to(device)
-        model.scaler.scales_to(device=device, dtype=torch.float64)
+        scaler = copy.deepcopy(model.scaler).to(dtype=torch.float64, device="cpu")
 
-        # Create collate functions:
+        # Create collate functions
+        conditioning_keys = list(model.requested_inputs().keys())
+        if conditioning_keys:
+            splits = [("training", train_datasets), ("validation", val_datasets)]
+            for split, datasets in splits:
+                if len(datasets[0]) == 0:
+                    continue
+
+                fields = datasets[0][0]._asdict()
+                missing_keys = [key for key in conditioning_keys if key not in fields]
+                if missing_keys:
+                    logging.warning(
+                        f"System conditioning is enabled but {missing_keys} are not in "
+                        f"the {split} data and will fall back to defaults."
+                    )
+
+        conditioning_callables = (
+            [get_system_data_transform(conditioning_keys)] if conditioning_keys else []
+        )
+
+        target_keys = list(train_targets.keys())
+        # Shared callables that run after `atomic_basis_transform` (and after
+        # rotational augmentation in training).
+        base_callables: List[CollateTransform] = [
+            get_system_with_neighbor_lists_transform(requested_neighbor_lists),
+            *conditioning_callables,
+            get_remove_additive_transform(additive_models, train_targets),
+            get_remove_scale_transform(scaler),
+        ]
         collate_fn_train = CollateFn(
-            target_keys=list(train_targets.keys()),
+            target_keys=target_keys,
             callables=[
                 atomic_basis_transform,
                 rotational_augmenter.apply_random_augmentations,
-                get_system_with_neighbor_lists_transform(requested_neighbor_lists),
-                get_remove_additive_transform(additive_models, train_targets),
-                get_remove_scale_transform(scaler),
+                *base_callables,
             ],
-            batch_atom_bounds=batch_atom_bounds,
         )
         collate_fn_val = CollateFn(
-            target_keys=list(train_targets.keys()),
+            target_keys=target_keys,
             callables=[  # no augmentation for validation
                 atomic_basis_transform,
-                get_system_with_neighbor_lists_transform(requested_neighbor_lists),
-                get_remove_additive_transform(additive_models, train_targets),
-                get_remove_scale_transform(scaler),
+                *base_callables,
             ],
-            batch_atom_bounds=batch_atom_bounds,
         )
 
-        # Create dataloader for the training datasets:
+        # Now move the whole model (including the composition model and scaler,
+        # which were trained in float64 above) to the training device and dtype.
+        model.to(device=device, dtype=dtype)
+
         if self.hypers["num_workers"] is None:
             num_workers = get_num_workers()
             logging.info(
@@ -277,89 +495,27 @@ class Trainer(TrainerInterface[TrainerHypers]):
             num_workers = self.hypers["num_workers"]
             validate_num_workers(num_workers)
 
-        # Samplers that need set_epoch() called each epoch (may be DistributedSampler
-        # or MaxAtomDistributedBatchSampler depending on which path is taken below).
-        epoch_samplers: List[
-            Union[DistributedSampler, MaxAtomDistributedBatchSampler]
-        ] = []
-
-        train_dataloaders = []
-        for train_dataset, train_sampler in zip(
-            train_datasets, train_samplers, strict=True
-        ):
-            if max_atoms is not None:
-                batch_sampler = MaxAtomDistributedBatchSampler(
-                    dataset=train_dataset,
-                    max_atoms=max_atoms,
-                    min_atoms=self.hypers["min_atoms_per_batch"],
-                    num_replicas=world_size,
-                    rank=rank,
-                    shuffle=True,
-                    drop_last=True,
-                )
-                epoch_samplers.append(batch_sampler)
-                train_dataloaders.append(
-                    DataLoader(
-                        dataset=train_dataset,
-                        batch_sampler=batch_sampler,
-                        collate_fn=collate_fn_train,
-                        num_workers=num_workers,
-                    )
-                )
-            else:
-                if len(train_dataset) < self.hypers["batch_size"]:
-                    raise ValueError(
-                        f"A training dataset has fewer samples "
-                        f"({len(train_dataset)}) than the batch size "
-                        f"({self.hypers['batch_size']}). "
-                        "Please reduce the batch size."
-                    )
-                if train_sampler is not None:
-                    epoch_samplers.append(train_sampler)
-                train_dataloaders.append(
-                    DataLoader(
-                        dataset=train_dataset,
-                        batch_size=self.hypers["batch_size"],
-                        sampler=train_sampler,
-                        shuffle=(train_sampler is None),
-                        drop_last=(train_sampler is None),
-                        collate_fn=collate_fn_train,
-                        num_workers=num_workers,
-                    )
-                )
+        # Create dataloader for the training datasets:
+        train_dataloaders, epoch_samplers = build_train_dataloaders(
+            train_datasets=train_datasets,
+            train_distributed_samplers=train_samplers,
+            collate_fn_train=collate_fn_train,
+            batch_size=self.hypers["batch_size"],
+            max_atoms_per_batch=max_atoms,
+            min_atoms_per_batch=self.hypers["min_atoms_per_batch"],
+            num_workers=num_workers,
+        )
         train_dataloader = CombinedDataLoader(train_dataloaders, shuffle=True)
 
         # Create dataloader for the validation datasets:
-        val_dataloaders = []
-        for val_dataset, val_sampler in zip(val_datasets, val_samplers, strict=True):
-            if max_atoms is not None:
-                val_batch_sampler = MaxAtomDistributedBatchSampler(
-                    dataset=val_dataset,
-                    max_atoms=max_atoms,
-                    num_replicas=world_size,
-                    rank=rank,
-                    shuffle=False,
-                )
-                val_dataloaders.append(
-                    DataLoader(
-                        dataset=val_dataset,
-                        batch_sampler=val_batch_sampler,
-                        collate_fn=collate_fn_val,
-                        num_workers=num_workers,
-                    )
-                )
-            else:
-                val_dataloaders.append(
-                    DataLoader(
-                        dataset=val_dataset,
-                        batch_size=self.hypers["batch_size"],
-                        sampler=val_sampler,
-                        shuffle=False,
-                        drop_last=False,
-                        collate_fn=collate_fn_val,
-                        num_workers=num_workers,
-                    )
-                )
+        val_dataloaders = build_val_dataloaders(
+            val_datasets=val_datasets,
+            val_distributed_samplers=val_samplers,
+            collate_fn_val=collate_fn_val,
+            batch_size=self.hypers["batch_size"],
+            max_atoms_per_batch=max_atoms,
+            num_workers=num_workers,
+        )
         val_dataloader = CombinedDataLoader(val_dataloaders, shuffle=False)
 
         if is_distributed:
@@ -399,7 +555,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
         if self.optimizer_state_dict is not None:
             # try to load the optimizer state dict, but this is only possible
             # if there are no new targets in the model (new parameters)
-            if not (model.module if is_distributed else model).has_new_targets:
+            if not self.has_new_targets:
                 optimizer.load_state_dict(self.optimizer_state_dict)
 
         # Create a learning rate scheduler
@@ -407,7 +563,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
 
         if self.scheduler_state_dict is not None:
             # same as the optimizer, try to load the scheduler state dict
-            if not (model.module if is_distributed else model).has_new_targets:
+            if not self.has_new_targets:
                 lr_scheduler.load_state_dict(self.scheduler_state_dict)
 
         per_structure_targets = self.hypers["per_structure_targets"]
@@ -437,10 +593,6 @@ class Trainer(TrainerInterface[TrainerHypers]):
 
             train_loss = 0.0
             for batch in train_dataloader:
-                # Skip None batches (those outside batch_atom_bounds)
-                if should_skip_batch(batch, is_distributed, device):
-                    continue
-
                 optimizer.zero_grad()
 
                 systems, targets, extra_data = unpack_batch(batch)
@@ -465,7 +617,9 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 # not per-property. This transformation only applies to targets with
                 # per-property scales (i.e. multiple blocks or multiple properties), and
                 # leaves the others unchanged.
-                predictions = (model.module if is_distributed else model).scaler(
+                predictions = (
+                    model.module if is_distributed else model
+                ).scaler.apply_scales(
                     systems,
                     predictions,
                     remove=False,
@@ -477,9 +631,11 @@ class Trainer(TrainerInterface[TrainerHypers]):
 
                 if is_distributed:
                     # make sure all parameters contribute to the gradient calculation
-                    # to make torch DDP happy
-                    for param in model.parameters():
-                        train_loss_batch += 0.0 * param.sum()
+                    # to make torch DDP happy (e.g. when a target's head is kept in
+                    # the model but not part of the current run's targets)
+                    train_loss_batch += 0.0 * sum(
+                        p.sum() for p in model.parameters() if p.requires_grad
+                    )
 
                 train_loss_batch.backward()
                 torch.nn.utils.clip_grad_norm_(
@@ -498,14 +654,16 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 if epoch == start_epoch or epoch % self.hypers["log_interval"] == 0:
                     scaled_predictions = (
                         model.module if is_distributed else model
-                    ).scaler(
+                    ).scaler.apply_scales(
                         systems,
                         predictions,
                         remove=False,
                         use_per_target_scales=True,
                         use_per_property_scales=False,
                     )
-                    scaled_targets = (model.module if is_distributed else model).scaler(
+                    scaled_targets = (
+                        model.module if is_distributed else model
+                    ).scaler.apply_scales(
                         systems,
                         targets,
                         remove=False,
@@ -543,10 +701,6 @@ class Trainer(TrainerInterface[TrainerHypers]):
             ):  # keep gradients on if any of the targets require them
                 val_loss = 0.0
                 for batch in val_dataloader:
-                    # Skip None batches (those outside batch_atom_bounds)
-                    if should_skip_batch(batch, is_distributed, device):
-                        continue
-
                     systems, targets, extra_data = unpack_batch(batch)
                     systems, targets, extra_data = batch_to(
                         systems, targets, extra_data, dtype=dtype, device=device
@@ -571,7 +725,9 @@ class Trainer(TrainerInterface[TrainerHypers]):
                     # per-target, and not per-property. This transformation only applies
                     # to targets with per-property scales (i.e. multiple blocks or
                     # multiple properties), and leaves the others unchanged.
-                    predictions = (model.module if is_distributed else model).scaler(
+                    predictions = (
+                        model.module if is_distributed else model
+                    ).scaler.apply_scales(
                         systems,
                         predictions,
                         remove=False,
@@ -591,14 +747,16 @@ class Trainer(TrainerInterface[TrainerHypers]):
                     # needed for model selection
                     scaled_predictions = (
                         model.module if is_distributed else model
-                    ).scaler(
+                    ).scaler.apply_scales(
                         systems,
                         predictions,
                         remove=False,
                         use_per_target_scales=True,
                         use_per_property_scales=False,
                     )
-                    scaled_targets = (model.module if is_distributed else model).scaler(
+                    scaled_targets = (
+                        model.module if is_distributed else model
+                    ).scaler.apply_scales(
                         systems,
                         targets,
                         remove=False,
@@ -689,10 +847,12 @@ class Trainer(TrainerInterface[TrainerHypers]):
         if is_distributed:
             torch.distributed.destroy_process_group()
 
-    def save_checkpoint(self, model: ModelInterface, path: Union[str, Path]) -> None:
-        checkpoint = model.get_checkpoint()
-        if self.best_model_state_dict is not None:
-            self.best_model_state_dict["finetune_config"] = model.finetune_config
+    def save_checkpoint(
+        self, model: MetatrainModel[PET, Scaler], path: Union[str, Path]
+    ) -> None:
+        checkpoint = model.get_checkpoint(self.best_model_state_dict)
+        checkpoint["core"]["epoch"] = self.epoch
+        checkpoint["core"]["best_epoch"] = self.best_epoch
         checkpoint.update(
             {
                 "trainer_ckpt_version": self.__checkpoint_version__,
@@ -702,7 +862,6 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 "scheduler_state_dict": self.scheduler_state_dict,
                 "best_epoch": self.best_epoch,
                 "best_metric": self.best_metric,
-                "best_model_state_dict": self.best_model_state_dict,
                 "best_optimizer_state_dict": self.best_optimizer_state_dict,
             }
         )
@@ -728,23 +887,17 @@ class Trainer(TrainerInterface[TrainerHypers]):
             trainer.epoch = None  # interpreted as zero in the training loop
         trainer.best_epoch = checkpoint["best_epoch"]
         trainer.best_metric = checkpoint["best_metric"]
-        trainer.best_model_state_dict = checkpoint["best_model_state_dict"]
+        trainer.best_model_state_dict = MetatrainModel.get_state_dict_from_checkpoint(
+            checkpoint, "best_model_state_dict"
+        )
         trainer.best_optimizer_state_dict = checkpoint["best_optimizer_state_dict"]
 
         return trainer
 
     @classmethod
-    def upgrade_checkpoint(cls, checkpoint: Dict) -> Dict:
-        for v in range(1, cls.__checkpoint_version__):
-            if checkpoint["trainer_ckpt_version"] == v:
-                update = getattr(checkpoints, f"trainer_update_v{v}_v{v + 1}")
-                update(checkpoint)
-                checkpoint["trainer_ckpt_version"] = v + 1
-
-        if checkpoint["trainer_ckpt_version"] != cls.__checkpoint_version__:
-            raise RuntimeError(
-                f"Unable to upgrade the checkpoint: the checkpoint is using "
-                f"trainer version {checkpoint['trainer_ckpt_version']}, while the "
-                f"current trainer version is {cls.__checkpoint_version__}."
-            )
-        return checkpoint
+    def upgrade_checkpoint(
+        cls, checkpoint: dict[str, Any], version: Optional[int] = None
+    ) -> dict[str, Any]:
+        return common_upgrade_checkpoint(
+            checkpoint, version, cls.__checkpoint_version__, "trainer", checkpoints
+        )

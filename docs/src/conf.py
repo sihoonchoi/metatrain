@@ -29,6 +29,7 @@ ROOT = os.path.abspath(os.path.join("..", ".."))
 sys.path.append(os.path.join(ROOT, "docs"))
 from generate_examples.conf import sphinx_gallery_conf  # noqa
 from src.architectures.generate import setup_architectures_docs  # noqa
+from src.extenders.generate_extenders_docs import setup_extenders_docs  # noqa
 
 
 # -- Project information -----------------------------------------------------
@@ -89,6 +90,7 @@ def generate_examples():
 def setup(app):
     copy_readme()
     generate_examples()
+    setup_extenders_docs()
     setup_architectures_docs()
 
 
@@ -119,6 +121,7 @@ exclude_patterns = [
     "sg_execution_times.rst",
     "architectures/templates/*",
     "architectures/README.md",
+    "extenders/templates/*",
 ]
 
 
@@ -130,7 +133,7 @@ autodoc_typehints = "both"
 autodoc_typehints_format = "short"
 
 intersphinx_mapping = {
-    "ase": ("https://ase-lib.org/", None),
+    "ase": ("https://docs.ase-lib.org/", None),
     "python": ("https://docs.python.org/3", None),
     "torch": ("https://docs.pytorch.org/docs/stable/", None),
     "metatensor": ("https://docs.metatensor.org/latest/", None),
@@ -147,7 +150,10 @@ bibtex_reference_style = "author_year"
 # sitemap/SEO settings
 html_baseurl = "https://docs.metatensor.org/metatrain/latest/"  # prefix for the sitemap
 sitemap_url_scheme = "{link}"  # avoids language settings
-html_extra_path = ["robots.txt"]  # extra files to move
+html_extra_path = [
+    "robots.txt",
+    "architectures/generated/schemas",
+]  # extra files to move
 
 # -- Options for HTML output -------------------------------------------------
 

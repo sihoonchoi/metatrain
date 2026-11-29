@@ -69,8 +69,8 @@ def model_trainer_():
                 "reader": "ase",
             },
             "targets": {
-                "positions": positions_target,
-                "momenta": momenta_target,
+                "position": positions_target,
+                "momentum": momenta_target,
             },
         }
     )
@@ -91,21 +91,22 @@ def model_trainer_():
     hypers["num_attention_layers"] = 1
     hypers["num_gnn_layers"] = 1
 
-    model = FlashMDSymplectic(hypers, dataset_info)
+    model_hypers = hypers
 
     hypers = copy.deepcopy(DEFAULT_HYPERS)
     hypers["training"]["num_epochs"] = 1
     loss_hypers = OmegaConf.create(
-        {"positions": CONF_LOSS.copy(), "momenta": CONF_LOSS.copy()}
+        {"position": CONF_LOSS.copy(), "momentum": CONF_LOSS.copy()}
     )
     loss_hypers = OmegaConf.to_container(loss_hypers, resolve=True)
     hypers["training"]["loss"] = loss_hypers
 
     trainer = Trainer(hypers["training"])
+    model = trainer.setup(model_hypers, dataset_info)
 
     trainer.train(
         model,
-        dtype=model.__supported_dtypes__[0],
+        dtype=model.core.__supported_dtypes__[0],
         devices=[torch.device("cpu")],
         train_datasets=[dataset],
         val_datasets=[dataset],
@@ -158,8 +159,8 @@ class TestCheckpoints(CheckpointTests):
                     "reader": "ase",
                 },
                 "targets": {
-                    "positions": positions_target,
-                    "momenta": momenta_target,
+                    "position": positions_target,
+                    "momentum": momenta_target,
                 },
             }
         )
@@ -180,21 +181,22 @@ class TestCheckpoints(CheckpointTests):
         hypers["num_attention_layers"] = 1
         hypers["num_gnn_layers"] = 1
 
-        model = FlashMDSymplectic(hypers, dataset_info)
+        model_hypers = hypers
 
         hypers = copy.deepcopy(DEFAULT_HYPERS)
         hypers["training"]["num_epochs"] = 1
         loss_hypers = OmegaConf.create(
-            {"positions": CONF_LOSS.copy(), "momenta": CONF_LOSS.copy()}
+            {"position": CONF_LOSS.copy(), "momentum": CONF_LOSS.copy()}
         )
         loss_hypers = OmegaConf.to_container(loss_hypers, resolve=True)
         hypers["training"]["loss"] = loss_hypers
 
         trainer = Trainer(hypers["training"])
+        model = trainer.setup(model_hypers, dataset_info)
 
         trainer.train(
             model,
-            dtype=model.__supported_dtypes__[0],
+            dtype=model.core.__supported_dtypes__[0],
             devices=[torch.device("cpu")],
             train_datasets=[dataset],
             val_datasets=[dataset],

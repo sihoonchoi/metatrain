@@ -8,6 +8,7 @@ from metatrain.utils.testing import (
     AutogradTests,
     CheckpointTests,
     ExportedTests,
+    ExtendersSupportTests,
     InputTests,
     OutputTests,
     TorchscriptTests,
@@ -36,6 +37,18 @@ class TestOutput(OutputTests, SoapBPNNTests):
     supports_vector_outputs = True
     supports_spherical_rank2_outputs = False
 
+    supports_last_layer_features = {
+        "vector": False,
+        "spherical": False,
+        "spherical_atomic_basis": False,
+    }
+
+    # We need a batch size larger than the number of last layer features
+    # in order to test that outputs are linear with respect to the
+    # last layer features.
+    atoms_per_system = 2
+    batch_size = 150
+
     @pytest.fixture
     def n_features(self):
         return 128
@@ -47,6 +60,9 @@ class TestOutput(OutputTests, SoapBPNNTests):
     @pytest.fixture
     def single_atom_energy(self):
         return 0.0
+
+
+class TestExtendersSupport(ExtendersSupportTests, SoapBPNNTests): ...
 
 
 class TestAutograd(AutogradTests, SoapBPNNTests):

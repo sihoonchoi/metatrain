@@ -22,7 +22,273 @@ changelog <https://keepachangelog.com/en/1.1.0/>`_ format. This project follows
 .. #######
 
 Unreleased
-----------
+-----------------------------
+
+Fixed
+#####
+
+- Restarting FlashMD, FlashMD-symplectic, MACE, DPA3, SPACE and LLPR trainings now
+  stops at ``num_epochs`` instead of running ``num_epochs`` more epochs, as in PET.
+- Datasets from XYZ files containing at least one missing stress/virial
+  would silently disable stress/virial training. Now partially missing data
+  is  accepted and the trainings run on the available data (#1344).
+- PET's bump cutoff is evaluated as a sigmoid, removing a float32 energy staircase
+  near the cutoff (#1340).
+- Memmap datasets support variant targets such as ``energy/gs`` (#1334).
+- Corrected type annotations to match existing runtime behavior (#1325).
+  Lint and formatting environments now install the project dependencies.
+- PET computes forces and stresses for batches of several structures faster
+- The ``"solver"`` adaptive cutoff of PET now finds the per-atom cutoff by bisection
+  instead of a Newton-bisection hybrid, which could get trapped in a two-cycle and
+  return an unconverged cutoff (wrong by up to ~1.5 Å) for some atoms. This made
+  energies jump by tens of meV under tiny displacements. Exported models must be
+  re-exported to pick up the fix (#1324).
+- Datasets read using ASE (e.g. ``.xyz`` files) with property names treated specially by
+  ASE (e.g. ``charges``, ``magmoms``) can be read (#1320).
+- PET models with ``featurizer_type: feedforward`` (the default) now export an
+  ``interaction_range`` of ``(num_gnn_layers + 1) * cutoff`` instead of
+  ``num_gnn_layers * cutoff``. The feedforward featurizer performs one more
+  message passing step after the last GNN layer, so the previous value was too
+  small by one cutoff, which could lead to truncated atomic environments in
+  simulation engines relying on ``interaction_range`` (e.g. for domain
+  decomposition) (#1296).
+- Ensemble losses (``gaussian_nll_ensemble``, ``gaussian_crps_ensemble`` and
+  ``empirical_crps_ensemble``) now work for targets with components, such as
+  ``non_conservative_force``, instead of failing when the mean and variance
+  blocks are built.
+- PET now symmetrizes and divides by the cell volume the predictions of
+  ``non_conservative_stress/<variant>`` targets, as it already did for
+  ``non_conservative_stress``.
+- ``MemmapDataset`` can now load generic targets with a variant (e.g.
+  ``non_conservative_stress/<variant>``), instead of failing with
+  ``'<name>/<variant>' is not a valid label name``.
+- Dataset merging and training restarts now accept equivalent unit spellings
+  such as ``A`` and ``angstrom`` or ``eV/A^3`` and
+  ``eV/angstrom^3``, avoiding false unit incompatibility errors.
+- PET attention now excludes keys with a zero cutoff factor with ``-inf`` instead of
+  penalising them with ``log(1e-15)``.
+- SPACE now creates the property labels of the ``feature`` output on the device of the
+  systems.
+- Continuing training from a SPACE checkpoint fine-tuned with ``inherit_heads`` no
+  longer copies the inherited weights again.
+- SPACE's per-block validation errors (``log_separate_blocks``) are now correct for
+  atomic-basis targets.
+- LLPR uncertainties of SPACE models trained on several targets are now correct.
+- FlashMD models can now be evaluated for any subset of their outputs.
+- PET with ``transformer_type: PreLN`` now adds the residual connection of the
+  attention output to the node embeddings when ``d_node`` equals ``d_pet``. It was
+  previously dropped, so the incoming node embeddings were discarded in each
+  transformer layer (#1314).
+- Exporting a SPACE model no longer deletes its gradient models, so the model can
+  still be used after it is exported (#1317).
+- LLPR uncertainties and ensembles of per-atom targets now include the scales of each
+  atomic type, instead of using the same scale for all of them (#1286).
+- Training with rotational augmentation no longer fails on targets split by atomic
+  type when some batches have no atomic type in common (#1286).
+- LLPR accumulates the covariance in float64, so that the uncertainties of float32
+  models no longer depend on the order of the batches (#1286).
+
+Added
+#####
+
+- Extenders as a new concept in metatrain. They can be used to augment the capabilities
+  of architectures (#1209).
+- PET has a smoother attention cutoff. The attention that the central atom pays to a
+  neighbor in the tail of the cutoff function is now proportional to its cutoff
+  function, instead of switching on abruptly when the neighbor has few competitors,
+  and the cutoff function no longer damps the attention of a neighbor to itself. This removes sharp features of the
+  potential energy surface when atoms enter or leave the cutoff (#1330). The previous
+  behavior is available with ``smooth_attention_cutoff: false``, and is kept for
+  existing checkpoints.
+- The experimental DPA3 architecture can now be used with LLPR (#1335).
+- SPACE models can now be fine-tuned on targets they were not trained on, optionally
+  initializing the new heads from existing ones with ``inherit_heads``.
+- Added ``experimental.lorem`` architecture (*Learning Long-Range
+  Representations with Equivariant Messages*, https://arxiv.org/abs/2507.19382).
+- ``mtt eval`` can measure the O(3) equivariance error of a model (``equivariance``
+  section of the eval options), optionally saving the O(3)-averaged predictions and
+  their variance.
+- ``mtt eval`` options gained a ``log_separate_blocks`` flag, matching the training
+  hyperparameter of the same name, to report all metrics separately for each block of
+  each target instead of aggregated over the whole target.
+- LLPR uncertainties and ensembles for targets with several blocks, such as spherical
+  targets and targets in an atomic basis, and for SPACE and MACE (#1286).
+- Ensemble losses for targets with several blocks (#1286).
+- PET heads/readouts can be configured with the ``d_head`` (now optionally separate
+  for node and edge heads), ``head_type``, ``num_head_layers`` and
+  ``readout_type`` hyperparameters, globally or per target (#1308).
+- LLPR supports PET with ``head_type: per_block`` and ``readout_type: one-hot``
+  (#1308).
+- LLPR models can drop their covariances and keep only the ensembles, with
+  ``LLPRUncertaintyModel.remove_covariances()`` (#1308).
+- ``tox -e lint`` checks that all dependencies, including extras, have licenses
+  compatible with BSD-3-Clause (#1362).
+
+Changed
+#######
+
+- LLPR calibrates one factor for each property of each block of the targets
+  (#1286).
+- The last-layer features of MACE and SPACE have the keys and components of their
+  target (#1317).
+- ``ModelInterface.supported_outputs()`` returns a ``TargetInfo`` for each output,
+  with its layout, instead of a ``ModelOutput`` (#1317).
+- ``mtt::aux::mace_features`` has one block for each irrep, with repeated irreps
+  along the ``i_irrep`` property (#1317).
+
+Removed
+#######
+
+- SOAP-BPNN no longer exposes last-layer features for its spherical and Cartesian
+  targets, so LLPR is not available for them (#1317).
+- ``python-hostlist`` (GPL-licensed) is no longer a dependency. SLURM node lists are
+  now parsed by metatrain itself (#1362).
+
+Version 2026.4.1 - 2026-09-25
+-----------------------------
+
+Fixed
+#####
+
+- ``ZBL`` now accepts every spelling of the angstrom that metatomic accepts
+  (``angstrom``, ``Angstrom``, ``A``, ...), instead of only the exact string
+  ``angstrom``.
+
+Added
+#####
+
+- The DPA3 architecture now can load pretrained multi-task DPA3 models.
+
+Changed
+#######
+
+- Models now check that the model hypers passed for restarting are the same as
+  those used for the original training. If no model hypers are specified in the
+  yaml file for restarting, that is fine, only the ones explicitly specified
+  will be checked.
+
+Removed
+#######
+
+Version 2026.4 - 2026-08-11
+-----------------------------
+
+Fixed
+#####
+
+- The distributed composition fit no longer sees duplicated samples on shards of uneven
+  size, which slightly biased the fitted weights whenever the dataset size was not
+  divisible by the number of ranks.
+- The ``Scaler`` now attaches the neighbor lists required by the additive models
+  itself, instead of relying on a previous fit having attached them to the systems as
+  a side effect.
+- ``DiskDatasetWriter`` in append mode now continues the entry numbering of the
+  existing zip instead of restarting from zero.
+- Loading a checkpoint newer than the installed architecture now raises a clear error
+  asking to upgrade metatrain, instead of a confusing upgrade failure.
+
+Added
+#####
+
+- ``mtt train`` now fails early when launched with more than one SLURM task
+  while distributed training is disabled or not supported by the architecture,
+  instead of silently running one full copy of the training per task.
+- ``max_atoms_per_batch`` now works with ``DiskDataset``: ``DiskDatasetWriter``
+  stores the number of atoms of every structure in a ``metadata/atom_counts.npy``
+  file, which the sampler reads without opening every entry in the zip.
+- Possibility to avoid warm-up in ``mtt eval`` with the ``--no-warm-up`` flag.
+- Possibility to skip the final RMSE/MAE evaluation in ``mtt train`` with the
+  ``final_eval`` input.
+- Possibility to avoid printing stats in ``mtt train`` with the ``print_stats`` input.
+- Optional per-system charge and spin-multiplicity conditioning for PET. Enabled via the
+  ``system_conditioning`` model hyperparameter, with per-system ``charge`` and
+  ``spin_multiplicity`` provided as ``extra_data``.
+- ``mtt eval`` can now write predictions in the memory-mapped ``MemmapDataset`` layout
+  by passing an output path ending in a path separator (e.g. ``-o predictions/``). The written
+  directory can be read back directly as a ``systems: read_from:`` dataset, which is
+  useful for very large evaluation runs.
+- MACE architecture now supports multi-headed MACE models through the ``mace_head_name`` hyperparameter.
+- Moved composition model and scaler to standalone architectures.
+  They can be trained, exported, and run for inference on their own
+  (``architecture: {name: composition | scaler}``), in addition to being
+  used inside the other architectures.
+- The ``atomic_baseline`` and ``fixed_scaling_weights`` hyperparameters now also accept
+  paths to pretrained composition/scaler checkpoints, which are loaded and reused instead
+  of being refitted from the training data.
+- Rotational augmentation now supports atomic-basis targets and Cartesian targets of
+  rank > 2.
+- Atom-pair (``sample_kind: atom_pair``) targets are now supported for ``scalar``,
+  ``cartesian``, and ``spherical`` target types.
+- LLPR energy ensembles can now return explicit ``positions`` and ``strain`` gradients,
+  giving per-member forces and virials, and hence their uncertainty, straight from the
+  exported model.
+
+Changed
+#######
+
+- The ``experimental.phace`` architecture was renamed to ``experimental.space``
+  ("Smooth Physical Architecture with Compact Equivariants"). The old name is gone:
+  the ``phace`` optional dependency is now ``space``, and existing checkpoints, which
+  record the old architecture name, will no longer load.
+- The ``distributed`` training option is now optional and deprecated: when it
+  is not set, distributed training is enabled exactly when the job runs under
+  more than one SLURM task.
+- ``DiskDataset`` reading now scales to zips with millions of files: the archive is
+  indexed once at construction and dataloader workers read from the index, instead of
+  each re-parsing the whole zip (which could take minutes and tens of GB of RAM). The
+  format is also validated at construction, with clear error messages for invalid zips.
+- The ``DiskDataset`` now uses the ``key`` option of targets (i.e. it looks for that key
+  in the dataset, instead of looking for the target name).
+- Avoid reindexing of spherical atomic basis targets during densification and
+  padding of atomic types.
+- PET requests a non-strict neighbor list and filters out-of-cutoff pairs internally.
+- The composition model moved from ``metatrain.utils.additive.CompositionModel`` to
+  ``metatrain.composition.CompositionModel``.
+- O(3) data augmentation is delegated to the ``metatomic.torch.o3`` module, requiring
+  ``metatomic-torch >= 0.1.17``. Random transformations are now drawn from the torch
+  RNG instead of scipy/numpy, which changes fixed-seed training trajectories.
+- ``RotationalAugmenter`` is now ``O3Augmenter``, with a ``group`` option selecting
+  the transformations to sample (``"O3"`` or ``"inversions"``). The PhACE
+  ``InversionAugmenter`` was removed in its favor.
+- The scaler model moved from ``metatrain.utils.scaler.Scaler`` to
+  ``metatrain.scaler.Scaler``.
+- ``Scaler``'s forward method no longer applies scales. Instead it returns the scales for
+  each target. To apply scales use ``Scaler.apply_scales``. This is because the previous
+  behavior was not compatible with the forward method of ``ModelInterface``.
+
+Removed
+#######
+
+- The ``spherical`` package is no longer a test dependency, and the
+  ``utils.testing.equivariance`` helpers are gone: the equivariance test suite now
+  rotates systems and reference outputs with ``metatomic.torch.o3`` directly.
+
+Version 2026.3.1 - 2026-07-01
+-----------------------------
+
+Fixed
+#####
+
+- Fixed a bug for FlashMD symplectic and new metatomic singular standard outputs.
+- Fixes in PET and LLPR to make upet work.
+
+Version 2026.3 - 2026-06-26
+-----------------------------
+
+Added
+#####
+
+- Allow extraction of the outputs of arbitrary internal layers in PET. These are
+  requested model outputs named with a ``"mtt::feature::<layer_name>"`` when running
+  inference of a PET checkpoint programmatically.
+- Metatrain now supports spherical targets where the irreps are different for each
+  atomic species. All models that support spherical targets have been adapted to
+  support this situation.
+- Metatrain now supports spherical rank 2 targets (although only PET can handle
+  them for now).
+- Generated JSON schema to validate yaml files passed to ``mtt train``. It is
+  included in the online documentation and can be used e.g. with VScode for
+  autocomplete, documentation and validation.
 
 Fixed
 #####
@@ -34,6 +300,7 @@ Fixed
   ``per_structure_targets`` when fitting scaler weights and correctly ignoring NaN
   stress entries. This will produce different training runs when
   ``non_conservative_stress`` is a target.
+- Validation errors issued by pydantic have been made clearer.
 
 Changed
 #######
@@ -41,6 +308,10 @@ Changed
 - ``ASEWriter`` now writes each batch to disk immediately. If a run is interrupted,
   the output file will contain all batches that completed before the interruption
   (previously no output was produced until the run finished).
+- ``MaskedDOSLoss`` has been renamed and refactored to a more general
+  ``ShiftAgnosticMSE``.
+- Code has been adapted to work with ``metatensor-core>=0.2.0`` and ``metatomic>0.1.12``
+  which had breaking changes.
 
 Version 2026.2.1 - 2026-03-03
 -----------------------------

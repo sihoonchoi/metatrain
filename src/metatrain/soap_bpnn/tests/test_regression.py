@@ -46,7 +46,7 @@ def test_regression_init():
 
     output = model(
         systems,
-        {"mtt::U0": ModelOutput(quantity="energy", unit="", sample_kind="system")},
+        {"mtt::U0": ModelOutput(unit="", sample_kind="system")},
     )
 
     expected_output = torch.tensor(
@@ -106,11 +106,10 @@ def test_regression_train(device):
     dataset_info = DatasetInfo(
         length_unit="Angstrom", atomic_types=[1, 6, 7, 8], targets=target_info_dict
     )
-    model = SoapBpnn(MODEL_HYPERS, dataset_info)
-    requested_neighbor_lists = get_requested_neighbor_lists(model)
 
     hypers["training"]["num_epochs"] = 1
     trainer = Trainer(hypers["training"])
+    model = trainer.setup(model_hypers=MODEL_HYPERS, dataset_info=dataset_info)
     trainer.train(
         model=model,
         dtype=torch.float32,
@@ -121,6 +120,7 @@ def test_regression_train(device):
     )
 
     # Predict on the first five systems
+    requested_neighbor_lists = get_requested_neighbor_lists(model)
     systems = [system.to(torch.float32, device) for system in systems]
     systems = [
         get_system_with_neighbor_lists(system, requested_neighbor_lists)
@@ -128,7 +128,7 @@ def test_regression_train(device):
     ]
     output = model(
         systems[:5],
-        {"mtt::U0": ModelOutput(quantity="energy", unit="", sample_kind="system")},
+        {"mtt::U0": ModelOutput(unit="", sample_kind="system")},
     )
 
     expected_output = torch.tensor(
@@ -195,12 +195,11 @@ def test_regression_train_spherical(device):
     dataset_info = DatasetInfo(
         length_unit="Angstrom", atomic_types=[1, 6, 7, 8], targets=target_info_dict
     )
-    model = SoapBpnn(MODEL_HYPERS, dataset_info)
-    requested_neighbor_lists = get_requested_neighbor_lists(model)
 
     hypers["training"]["num_epochs"] = 1
     hypers["training"]["num_workers"] = 0  # for reproducibility
     trainer = Trainer(hypers["training"])
+    model = trainer.setup(model_hypers=MODEL_HYPERS, dataset_info=dataset_info)
     trainer.train(
         model=model,
         dtype=torch.float32,
@@ -211,6 +210,7 @@ def test_regression_train_spherical(device):
     )
 
     # Predict on the first five systems
+    requested_neighbor_lists = get_requested_neighbor_lists(model)
     systems = [sample["system"] for sample in dataset]
     systems = [system.to(torch.float32, device) for system in systems]
     systems = [
@@ -219,11 +219,7 @@ def test_regression_train_spherical(device):
     ]
     output = model(
         systems,
-        {
-            "mtt::electron_density_basis": ModelOutput(
-                quantity="", unit="", sample_kind="atom"
-            )
-        },
+        {"mtt::electron_density_basis": ModelOutput(unit="", sample_kind="atom")},
     )
 
     expected_output = torch.tensor(

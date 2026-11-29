@@ -1,6 +1,7 @@
 import difflib
 import importlib
 import sys
+from copy import deepcopy
 from importlib.util import find_spec
 from pathlib import Path
 from types import ModuleType
@@ -25,8 +26,6 @@ def check_architecture_name(name: str) -> None:
     :raises ValueError: if the architecture is not found
     """
     try:
-        if name == "llpr":
-            return
         if find_spec(f"metatrain.{name}") is not None:
             return
         elif find_spec(f"metatrain.experimental.{name}") is not None:
@@ -60,7 +59,7 @@ def check_architecture_name(name: str) -> None:
 def check_architecture_options(
     name: str,
     options: Dict,
-) -> None:
+) -> dict:
     """Verifies that an options instance only contains valid keys
 
     If the architecture developer does not provide a validation scheme the ``options``
@@ -68,10 +67,15 @@ def check_architecture_options(
 
     :param name: name of the architecture
     :param options: architecture options to check
+
+    :return: validated architecture options.
     """
     hypers_classes = get_hypers_classes(name)
-    validate_architecture_options(
-        options, hypers_classes["model"], hypers_classes["trainer"]
+    return validate_architecture_options(
+        options,
+        hypers_classes["model"],
+        hypers_classes["trainer"],
+        architecture_name=name,
     )
 
 
@@ -237,10 +241,11 @@ def preload_documentation_module(name: str) -> ModuleType:
 
 def get_hypers_classes(name: str) -> Dict[str, type]:
     """
-    Returns the default architecture hyperparameters.
+    Returns the classes that define the hyperparameters for a given architecture.
 
     :param name: Name of the architecture
-    :return: Default hyperparameters of the architectures
+    :return: The hyperparameter classes for the architecture,
+      with keys "model" and "trainer".
     """
     check_architecture_name(name)
 
@@ -275,7 +280,9 @@ def get_default_hypers(name: str, base_precision: Optional[int] = None) -> Dict:
     :param name: Name of the architecture
     :param base_precision: If given, resolve ``${base_precision}`` interpolations
         to this value before returning.
-    :return: Default hyperparameters of the architecture
+    :return: Default hyperparameters of the architecture. This dict is a deep copy
+        of the defaults, so it can be modified without affecting the
+        original defaults.
     """
     check_architecture_name(name)
 
@@ -291,9 +298,9 @@ def get_default_hypers(name: str, base_precision: Optional[int] = None) -> Dict:
         cfg = OmegaConf.create({"base_precision": base_precision, **defaults})
         container = OmegaConf.to_container(cfg, resolve=True)
         container.pop("base_precision")
-        return container
+        return deepcopy(container)
 
-    return defaults
+    return deepcopy(defaults)
 
 
 def write_hypers_yaml(name: str, output_path: Path | str) -> None:

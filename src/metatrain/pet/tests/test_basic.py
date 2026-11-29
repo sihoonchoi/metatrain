@@ -1,13 +1,19 @@
 import copy
+import glob
+import gzip
 
 import pytest
+import torch
 
+from metatrain.utils.additive import ZBL
 from metatrain.utils.architectures import get_default_hypers
+from metatrain.utils.io import model_from_checkpoint
 from metatrain.utils.testing import (
     ArchitectureTests,
     AutogradTests,
     CheckpointTests,
     ExportedTests,
+    ExtendersSupportTests,
     InputTests,
     OutputTests,
     TorchscriptTests,
@@ -32,12 +38,27 @@ class PETTests(ArchitectureTests):
         return hypers
 
 
-class TestInput(InputTests, PETTests): ...
+class TestInput(InputTests, PETTests):
+    def test_zbl_is_an_additive_model(
+        self, minimal_model_hypers, dataset_info, default_hypers
+    ):
+        """Asking for ZBL attaches a ZBL additive model over the dataset types."""
+        hypers = copy.deepcopy(minimal_model_hypers)
+        hypers["zbl"] = True
+        trainer = self.trainer_cls(default_hypers["training"])
+        model = trainer.setup(hypers, dataset_info)
+
+        zbl_models = [m for m in model.additive_models if isinstance(m, ZBL)]
+        assert len(zbl_models) == 1
+        assert zbl_models[0].dataset_info.atomic_types == dataset_info.atomic_types
 
 
 class TestOutput(OutputTests, PETTests):
     is_equivariant_rotations = False
     is_equivariant_reflections = False
+    # the bias of the edge last layers is summed over the neighbors with the cutoff
+    # factors, so it adds a different offset to each atom
+    last_layer_features_are_affine = False
 
     @pytest.fixture
     def n_features(self, model_hypers):
@@ -58,6 +79,9 @@ class TestOutput(OutputTests, PETTests):
         )
 
         return model_hypers["d_head"] * num_readout_layers * 2
+
+
+class TestExtendersSupport(ExtendersSupportTests, PETTests): ...
 
 
 class TestAutograd(AutogradTests, PETTests): ...
@@ -86,3 +110,13 @@ class TestCheckpoints(CheckpointTests, PETTests):
         "checkpoints/model-v6_trainer-v3.ckpt.gz",
         "checkpoints/model-v6_trainer-v4.ckpt.gz",
     ]
+
+    def test_old_checkpoints_keep_scaler_and_composition_model(self):
+        """Check old checkpoints are wrapped with their scaler and composition model,
+        which needs the trainer to set up the model with upgraded hypers."""
+        for path in glob.glob("checkpoints/*.ckpt.gz"):
+            with gzip.open(path, "rb") as fd:
+                checkpoint = torch.load(fd, weights_only=False)
+            model = model_from_checkpoint(checkpoint, "export")
+            assert model.scaler is not None, path
+            assert len(model.additive_models) == 1, path

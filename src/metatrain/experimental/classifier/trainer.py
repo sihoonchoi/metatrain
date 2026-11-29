@@ -7,13 +7,15 @@ from typing import Any, Dict, List, Literal, Union
 import metatensor.torch as mts
 import torch
 from metatomic.torch import ModelOutput
-from torch.utils.data import DataLoader
 
 from metatrain.utils.abc import ModelInterface, TrainerInterface
 from metatrain.utils.data import (
     CollateFn,
     CombinedDataLoader,
     Dataset,
+    DatasetInfo,
+    build_train_dataloaders,
+    build_val_dataloaders,
     unpack_batch,
 )
 from metatrain.utils.io import check_file_extension, model_from_checkpoint
@@ -22,17 +24,54 @@ from metatrain.utils.neighbor_lists import (
     get_requested_neighbor_lists,
     get_system_with_neighbor_lists,
 )
+from metatrain.utils.wrapper import MetatrainModel
 
-from .documentation import TrainerHypers
+from .documentation import ModelHypers, TrainerHypers
 from .model import Classifier
 
 
-class Trainer(TrainerInterface[TrainerHypers]):
+class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
     __checkpoint_version__ = 1
+
+    def setup(
+        self, model_hypers: ModelHypers, dataset_info: DatasetInfo
+    ) -> MetatrainModel[Classifier]:
+
+        if self.hypers["model_checkpoint"] is None:
+            raise ValueError(
+                "A model checkpoint must be provided to train the "
+                "classifier (`model_checkpoint` hyper in the `training` "
+                "section)"
+            )
+
+        classifier = Classifier(model_hypers, dataset_info)
+
+        wrapped_model_checkpoint_path = self.hypers["model_checkpoint"]
+        checkpoint = torch.load(
+            wrapped_model_checkpoint_path, weights_only=False, map_location="cpu"
+        )
+        wrapped_model = model_from_checkpoint(checkpoint, "export")
+        classifier.set_wrapped_model(wrapped_model)
+
+        return MetatrainModel(
+            core=classifier,
+            additive_models=[],
+            scaler=None,
+            dataset_info=dataset_info,
+        )
+
+    def restart(
+        self,
+        model: MetatrainModel[Classifier],
+        dataset_info: DatasetInfo,
+        model_hypers: ModelHypers,
+    ) -> MetatrainModel[Classifier]:
+        model.restart(dataset_info, model_hypers=model_hypers)
+        return model
 
     def train(
         self,
-        model: Classifier,
+        model: MetatrainModel[Classifier],
         dtype: torch.dtype,
         devices: List[torch.device],
         train_datasets: List[Union[Dataset, torch.utils.data.Subset]],
@@ -46,24 +85,23 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 "A model checkpoint must be provided to train the Classifier "
                 "(model_checkpoint, under training, in the hypers)"
             )
-        wrapped_model_checkpoint_path = self.hypers["model_checkpoint"]
-        checkpoint = torch.load(
-            wrapped_model_checkpoint_path, weights_only=False, map_location="cpu"
-        )
-        wrapped_model = model_from_checkpoint(checkpoint, "export")
-        model.set_wrapped_model(wrapped_model)
+
+        # And get the wrapped model from the Classifier
+        wrapped_model = model.core.model
 
         device = devices[0]  # this trainer doesn't support multi-GPU training
         # check device and dtype against wrapped model class
-        if device.type not in wrapped_model.__class__.__supported_devices__:
+        supported_devices = wrapped_model.core.__class__.__supported_devices__
+        if device.type not in supported_devices:
             raise ValueError(
                 f"Device {device} not supported by the wrapped model. "
-                f"Supported devices are {wrapped_model.__class__.__supported_devices__}"
+                f"Supported devices are {supported_devices}"
             )
-        if dtype not in wrapped_model.__class__.__supported_dtypes__:
+        supported_dtypes = wrapped_model.core.__class__.__supported_dtypes__
+        if dtype not in supported_dtypes:
             raise ValueError(
                 f"dtype {dtype} not supported by the wrapped model. "
-                f"Supported dtypes are {wrapped_model.__class__.__supported_dtypes__}"
+                f"Supported dtypes are {supported_dtypes}"
             )
         logging.info(f"Training on device {device} with dtype {dtype}")
 
@@ -94,7 +132,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
         sample = train_datasets[0][0]
         system = sample["system"].to(device=device, dtype=dtype)
         with torch.no_grad():
-            features_dict = model.model(
+            features_dict = model.core.model(
                 [system],
                 {"feature": ModelOutput(sample_kind="atom")},
             )
@@ -106,7 +144,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
         logging.info(f"Feature size: {feature_size}")
 
         # Build the MLP
-        model.build_mlp(feature_size, num_classes)
+        model.core.build_mlp(feature_size, num_classes)
         model.to(device=device, dtype=dtype)
 
         logging.info("Setting up data loaders")
@@ -115,46 +153,29 @@ class Trainer(TrainerInterface[TrainerHypers]):
         targets_keys = list(model.dataset_info.targets.keys())
         collate_fn = CollateFn(target_keys=targets_keys)
 
+        max_atoms = self.hypers["max_atoms_per_batch"]
+
         # Create dataloader for the training datasets:
-        train_dataloaders = []
-        for train_dataset in train_datasets:
-            if len(train_dataset) < self.hypers["batch_size"]:
-                raise ValueError(
-                    f"A training dataset has fewer samples "
-                    f"({len(train_dataset)}) than the batch size "
-                    f"({self.hypers['batch_size']}). "
-                    "Please reduce the batch size."
-                )
-            train_dataloaders.append(
-                DataLoader(
-                    dataset=train_dataset,
-                    batch_size=self.hypers["batch_size"],
-                    shuffle=True,
-                    drop_last=False,
-                    collate_fn=collate_fn,
-                )
-            )
+        train_dataloaders, epoch_samplers = build_train_dataloaders(
+            train_datasets=train_datasets,
+            train_distributed_samplers=[None] * len(train_datasets),
+            collate_fn_train=collate_fn,
+            batch_size=self.hypers["batch_size"],
+            max_atoms_per_batch=max_atoms,
+            min_atoms_per_batch=self.hypers["min_atoms_per_batch"],
+            num_workers=0,
+        )
         train_dataloader = CombinedDataLoader(train_dataloaders, shuffle=True)
 
         # Create dataloader for the validation datasets:
-        val_dataloaders = []
-        for val_dataset in val_datasets:
-            if len(val_dataset) < self.hypers["batch_size"]:
-                raise ValueError(
-                    f"A validation dataset has fewer samples "
-                    f"({len(val_dataset)}) than the batch size "
-                    f"({self.hypers['batch_size']}). "
-                    "Please reduce the batch size."
-                )
-            val_dataloaders.append(
-                DataLoader(
-                    dataset=val_dataset,
-                    batch_size=self.hypers["batch_size"],
-                    shuffle=False,
-                    drop_last=False,
-                    collate_fn=collate_fn,
-                )
-            )
+        val_dataloaders = build_val_dataloaders(
+            val_datasets=val_datasets,
+            val_distributed_samplers=[None] * len(val_datasets),
+            collate_fn_val=collate_fn,
+            batch_size=self.hypers["batch_size"],
+            max_atoms_per_batch=max_atoms,
+            num_workers=0,
+        )
         val_dataloader = CombinedDataLoader(val_dataloaders, shuffle=False)
 
         # Setup optimizer
@@ -197,6 +218,8 @@ class Trainer(TrainerInterface[TrainerHypers]):
         best_model_state_dict = None
 
         for epoch in range(self.hypers["num_epochs"]):
+            for sampler in epoch_samplers:
+                sampler.set_epoch(epoch)
             # Training
             model.train()
             train_loss = 0.0
@@ -216,11 +239,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 # Forward pass - request logits for training
                 outputs = model(
                     systems,
-                    {
-                        target_name_logits: ModelOutput(
-                            quantity="", unit="", sample_kind="system"
-                        )
-                    },
+                    {target_name_logits: ModelOutput(unit="", sample_kind="system")},
                     None,
                 )
 
@@ -266,7 +285,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
                         systems,
                         {
                             target_name_logits: ModelOutput(
-                                quantity="", unit="", sample_kind="system"
+                                unit="", sample_kind="system"
                             )
                         },
                         None,
@@ -350,12 +369,14 @@ class Trainer(TrainerInterface[TrainerHypers]):
         raise ValueError("Classifier does not allow restarting training")
 
     @classmethod
-    def upgrade_checkpoint(cls, checkpoint: Dict) -> Dict:
+    def upgrade_checkpoint(cls, checkpoint: Dict, version: int | None = None) -> Dict:
+        if version is None:
+            version = cls.__checkpoint_version__
         # Currently at version 1, no upgrades needed yet
-        if checkpoint["trainer_ckpt_version"] != cls.__checkpoint_version__:
+        if checkpoint["trainer_ckpt_version"] != version:
             raise RuntimeError(
                 f"Unable to upgrade the checkpoint: the checkpoint is using "
                 f"trainer version {checkpoint['trainer_ckpt_version']}, while the "
-                f"current trainer version is {cls.__checkpoint_version__}."
+                f"current trainer version is {version}."
             )
         return checkpoint

@@ -4,8 +4,10 @@ LLPR
 
 The LLPR architecture is a "wrapper" architecture that enables cheap uncertainty
 quantification via the last-layer prediction rigidity (LLPR) approach proposed by Bigi
-et al:footcite:p:`bigi_mlst_2024`. It is compatible with the following ``metatrain``
-models constructed from NN-based architectures: :ref:`arch-pet` and
+et al. :footcite:p:`bigi_mlst_2024`. It is compatible with the ``metatrain`` models
+that expose the :ref:`last-layer features <mtt-aux-target-last-layer-features>` of
+their targets: all the targets of :ref:`arch-pet`, :ref:`arch-flashmd`,
+:ref:`arch-mace` and :ref:`arch-space`, and the scalar targets of
 :ref:`arch-soap_bpnn`.
 
 This implementation further allows the user to perform gradient-based tuning of the
@@ -14,6 +16,12 @@ estimates. Gradients (e.g. forces and stresses) are not yet used.
 
 Note that the uncertainties computed with this implementation are returned as standard
 deviations, and not variances.
+
+Targets with components or several blocks, such as non-conservative forces, spherical
+targets with more than one ``o3_lambda`` or targets in an atomic basis, are supported:
+the uncertainties have the same layout as the target, and are calibrated separately for
+each property of each block. For Cartesian targets, they are the standard deviations of
+the single components, not of the magnitude of the vector.
 
 Additional outputs
 ------------------
@@ -29,7 +37,7 @@ architecture can also output the following additional quantity:
 
 from typing import Literal, Optional
 
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 from metatrain.utils.loss import LossSpecification
 
@@ -47,8 +55,10 @@ class ModelHypers(TypedDict):
 class TrainerHypers(TypedDict):
     """Hyperparameters for the LLPR trainer."""
 
-    distributed: bool = False
-    """Whether to use distributed training"""
+    distributed: NotRequired[bool]
+    """Whether to use distributed training. When not set, distributed training
+    is enabled automatically when running under more than one SLURM task.
+    Setting this option explicitly is deprecated."""
     distributed_port: int = 39591
     """Port for distributed communication among processes"""
     batch_size: int = 8
@@ -68,7 +78,8 @@ class TrainerHypers(TypedDict):
     If set to ``null``, the internal routine will determine the smallest regularizer
     value that guarantees numerical stability in matrix inversion. Having exposed the
     formula here, we also note to the user that the training routine of the LLPR
-    wrapper model finds the ideal global calibration factor :math:`\alpha`."""
+    wrapper model finds the ideal calibration factor :math:`\alpha` of each property
+    of each block of each target."""
 
     model_checkpoint: Optional[str] = None
     """This should provide the checkpoint to the model for which the
@@ -132,11 +143,19 @@ class TrainerHypers(TypedDict):
     grad_clip_norm: float = 1.0
     """Maximum gradient norm value, by default inf (no clipping)"""
 
-    batch_atom_bounds: list[Optional[int]] = [None, None]
-    """Bounds for the number of atoms per batch as [min, max]. Batches with atom
-    counts outside these bounds will be skipped during training. Use ``None`` for
-    either value to disable that bound. This is useful for preventing out-of-memory
-    errors and ensuring consistent computational load. Default: ``[None, None]``."""
+    max_atoms_per_batch: Optional[int] = None
+    """If set, use greedy atom-count packing instead of fixed ``batch_size`` for
+    the gradient-based ensemble training loop. Structures are accumulated into
+    each batch until adding another would exceed this limit, producing variable
+    numbers of structures per batch. Supported with any dataset type. When set,
+    ``batch_size`` is ignored for constructing the ensemble training and
+    validation batches (it is still used for the LLPR covariance/calibration
+    passes)."""
+
+    min_atoms_per_batch: int = 0
+    """Minimum total number of atoms required to keep a batch when
+    ``max_atoms_per_batch`` is set. Batches whose total atom count falls below this
+    threshold are discarded during packing. Defaults to ``0`` (no minimum)."""
 
     calibration_method: Literal["absolute_residuals", "squared_residuals", "crps"] = (
         "absolute_residuals"

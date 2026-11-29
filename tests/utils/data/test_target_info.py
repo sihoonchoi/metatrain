@@ -5,6 +5,7 @@ import torch
 from omegaconf import DictConfig
 
 from metatrain.utils.data.target_info import (
+    TargetInfo,
     get_energy_target_info,
     get_generic_target_info,
     is_auxiliary_output,
@@ -55,14 +56,80 @@ def cartesian_target_config() -> DictConfig:
     )
 
 
+@pytest.fixture
+def scalar_atom_pair_target_config() -> DictConfig:
+    return DictConfig(
+        {
+            "quantity": "scalar",
+            "unit": "",
+            "sample_kind": "atom_pair",
+            "num_subtargets": 10,
+            "type": "scalar",
+        }
+    )
+
+
+@pytest.fixture
+def cartesian_atom_pair_target_config() -> DictConfig:
+    return DictConfig(
+        {
+            "quantity": "dipole",
+            "unit": "D",
+            "sample_kind": "atom_pair",
+            "num_subtargets": 5,
+            "type": {
+                "Cartesian": {
+                    "rank": 1,
+                }
+            },
+        }
+    )
+
+
+ATOM_PAIR_SAMPLE_NAMES = [
+    "system",
+    "first_atom",
+    "second_atom",
+    "cell_shift_a",
+    "cell_shift_b",
+    "cell_shift_c",
+]
+
+
 @pytest.fixture(params=[None, "cartesian", "coupled"])
 def spherical_product(request) -> Literal[None, "cartesian", "coupled"]:
     return request.param
 
 
+@pytest.fixture(params=[False, True], ids=["one_irrep", "two_irreps"])
+def spherical_has_two_irreps(request) -> bool:
+    """Whether the target has one set of irreps for rows and one for columns."""
+    return request.param
+
+
 @pytest.fixture
-def spherical_target_config(spherical_product) -> DictConfig:
-    return DictConfig(
+def spherical_target_config(spherical_product, spherical_has_two_irreps) -> DictConfig:
+    irreps: list[list[dict[str, int]]] | list[dict[str, int]]
+    if spherical_has_two_irreps:
+        irreps = [
+            [
+                {"o3_lambda": 0, "o3_sigma": 1},
+                {"o3_lambda": 1, "o3_sigma": 1},
+                {"o3_lambda": 2, "o3_sigma": 1},
+            ],
+            [
+                {"o3_lambda": 0, "o3_sigma": 1},
+                {"o3_lambda": 1, "o3_sigma": 1},
+            ],
+        ]
+    else:
+        irreps = [
+            {"o3_lambda": 0, "o3_sigma": 1},
+            {"o3_lambda": 1, "o3_sigma": 1},
+            {"o3_lambda": 2, "o3_sigma": 1},
+        ]
+
+    target_config = DictConfig(
         {
             "quantity": "spherical",
             "unit": "",
@@ -71,20 +138,55 @@ def spherical_target_config(spherical_product) -> DictConfig:
             "type": {
                 "spherical": {
                     "product": spherical_product,
-                    "irreps": [
-                        {"o3_lambda": 0, "o3_sigma": 1},
-                        {"o3_lambda": 1, "o3_sigma": 1},
-                        {"o3_lambda": 2, "o3_sigma": 1},
-                    ],
+                    "irreps": irreps,
                 },
             },
         }
     )
 
+    if spherical_has_two_irreps and spherical_product is None:
+        with pytest.raises(ValueError, match="Two sets of irreps were provided"):
+            get_generic_target_info("spherical", target_config)
+        pytest.skip("Two sets of irreps without product is not valid.")
+    return target_config
+
 
 @pytest.fixture
-def spherical_atomicbasis_target_config(spherical_product) -> DictConfig:
-    return DictConfig(
+def spherical_atomicbasis_target_config(
+    spherical_product, spherical_has_two_irreps
+) -> DictConfig:
+    irreps: dict[int, list[list[dict[str, int]]]] | dict[int, list[dict[str, int]]]
+    if spherical_has_two_irreps:
+        irreps = {
+            1: [
+                [{"o3_lambda": 0, "o3_sigma": 1}],
+                [
+                    {"o3_lambda": 0, "o3_sigma": 1},
+                ],
+            ],
+            6: [
+                [
+                    {"o3_lambda": 0, "o3_sigma": 1},
+                    {"o3_lambda": 1, "o3_sigma": 1},
+                    {"o3_lambda": 2, "o3_sigma": 1},
+                ],
+                [
+                    {"o3_lambda": 0, "o3_sigma": 1},
+                    {"o3_lambda": 1, "o3_sigma": 1},
+                ],
+            ],
+        }
+    else:
+        irreps = {
+            1: [{"o3_lambda": 0, "o3_sigma": 1}],
+            6: [
+                {"o3_lambda": 0, "o3_sigma": 1},
+                {"o3_lambda": 1, "o3_sigma": 1},
+                {"o3_lambda": 2, "o3_sigma": 1},
+            ],
+        }
+
+    target_config = DictConfig(
         {
             "quantity": "spherical_atomicbasis",
             "unit": "",
@@ -93,18 +195,17 @@ def spherical_atomicbasis_target_config(spherical_product) -> DictConfig:
             "type": {
                 "spherical": {
                     "product": spherical_product,
-                    "irreps": {
-                        1: [{"o3_lambda": 0, "o3_sigma": 1}],
-                        6: [
-                            {"o3_lambda": 0, "o3_sigma": 1},
-                            {"o3_lambda": 1, "o3_sigma": 1},
-                            {"o3_lambda": 2, "o3_sigma": 1},
-                        ],
-                    },
+                    "irreps": irreps,
                 },
             },
         }
     )
+
+    if spherical_has_two_irreps and spherical_product is None:
+        with pytest.raises(ValueError, match="Two sets of irreps were provided"):
+            get_generic_target_info("spherical_atomicbasis", target_config)
+        pytest.skip("Two sets of irreps without product is not valid.")
+    return target_config
 
 
 def test_layout_energy(energy_target_config):
@@ -181,7 +282,43 @@ def test_layout_cartesian(cartesian_target_config):
     assert not target_info.is_atomic_basis
 
 
-def test_layout_spherical(spherical_target_config, spherical_product):
+def test_layout_scalar_atom_pair(scalar_atom_pair_target_config):
+    target_info = get_generic_target_info("scalar", scalar_atom_pair_target_config)
+    assert target_info.quantity == "scalar"
+    assert target_info.unit == ""
+    assert target_info.sample_kind == "atom_pair"
+    assert target_info.gradients == []
+    assert target_info.device == target_info.layout.device
+    assert target_info.layout.block().samples.names == ATOM_PAIR_SAMPLE_NAMES
+
+    # Check that TargetInfo correctly identifies the type of target.
+    assert target_info.is_scalar
+    assert not target_info.is_cartesian
+    assert not target_info.is_spherical
+    assert not target_info.is_atomic_basis
+
+
+def test_layout_cartesian_atom_pair(cartesian_atom_pair_target_config):
+    target_info = get_generic_target_info(
+        "cartesian", cartesian_atom_pair_target_config
+    )
+    assert target_info.quantity == "dipole"
+    assert target_info.unit == "D"
+    assert target_info.sample_kind == "atom_pair"
+    assert target_info.gradients == []
+    assert target_info.device == target_info.layout.device
+    assert target_info.layout.block().samples.names == ATOM_PAIR_SAMPLE_NAMES
+
+    # Check that TargetInfo correctly identifies the type of target.
+    assert not target_info.is_scalar
+    assert target_info.is_cartesian
+    assert not target_info.is_spherical
+    assert not target_info.is_atomic_basis
+
+
+def test_layout_spherical(
+    spherical_target_config, spherical_product, spherical_has_two_irreps
+):
     target_info = get_generic_target_info("spherical", spherical_target_config)
     assert target_info.quantity == "spherical"
     assert target_info.unit == ""
@@ -196,15 +333,17 @@ def test_layout_spherical(spherical_target_config, spherical_product):
     assert not target_info.is_atomic_basis
 
     if spherical_product is None:
-        assert len(target_info.layout.blocks()) == 3
+        num_blocks = 3
     elif spherical_product == "cartesian":
-        assert len(target_info.layout.blocks()) == 9
+        num_blocks = 6 if spherical_has_two_irreps else 9
     elif spherical_product == "coupled":
-        assert len(target_info.layout.blocks()) == 5
+        num_blocks = 4 if spherical_has_two_irreps else 5
+
+    assert len(target_info.layout.blocks()) == num_blocks
 
 
 def test_layout_spherical_atomicbasis(
-    spherical_atomicbasis_target_config, spherical_product
+    spherical_atomicbasis_target_config, spherical_product, spherical_has_two_irreps
 ):
     target_info = get_generic_target_info(
         "spherical_atomicbasis", spherical_atomicbasis_target_config
@@ -222,11 +361,13 @@ def test_layout_spherical_atomicbasis(
     assert target_info.is_atomic_basis
 
     if spherical_product is None:
-        assert len(target_info.layout.blocks()) == 4
+        num_blocks = 4
     elif spherical_product == "cartesian":
-        assert len(target_info.layout.blocks()) == 10
+        num_blocks = 7 if spherical_has_two_irreps else 10
     elif spherical_product == "coupled":
-        assert len(target_info.layout.blocks()) == 6
+        num_blocks = 5 if spherical_has_two_irreps else 6
+
+    assert len(target_info.layout.blocks()) == num_blocks
 
 
 def test_is_auxiliary_output():
@@ -273,6 +414,14 @@ def test_torchscript_scalar(scalar_target_config):
 
 def test_torchscript_cartesian(cartesian_target_config):
     _test_instance_torchscript_compatible(cartesian_target_config)
+
+
+def test_torchscript_scalar_atom_pair(scalar_atom_pair_target_config):
+    _test_instance_torchscript_compatible(scalar_atom_pair_target_config)
+
+
+def test_torchscript_cartesian_atom_pair(cartesian_atom_pair_target_config):
+    _test_instance_torchscript_compatible(cartesian_atom_pair_target_config)
 
 
 def test_torchscript_spherical(spherical_target_config):
@@ -407,3 +556,51 @@ def test_layout_spherical_atomicbasis_with_variant(
             assert block.properties.names == ["l_1", "l_2", "n_1", "n_2"]
         else:
             assert block.properties.names == ["n"]
+
+
+@pytest.mark.parametrize(
+    "unit, other_unit, compatible",
+    [
+        pytest.param("eV/A^3", "eV/angstrom^3", True, id="powered-unit-alias"),
+        pytest.param("eV/A", "eV/angstrom", True, id="derived-unit-alias"),
+        pytest.param("A", "angstrom", True, id="length-alias"),
+        pytest.param("eV", "meV", False, id="different-energy-scales"),
+        pytest.param("angstrom", "nm", False, id="different-length-scales"),
+        pytest.param("eV", "angstrom", False, id="different-dimensions"),
+        pytest.param("", "eV", False, id="one-unit-empty"),
+        pytest.param("", "", True, id="both-units-empty"),
+    ],
+)
+def test_is_compatible_with_units(
+    energy_target_config: DictConfig, unit: str, other_unit: str, compatible: bool
+) -> None:
+    layout = get_energy_target_info("energy", energy_target_config).layout
+    target = TargetInfo(layout, quantity="custom", unit=unit)
+    other = TargetInfo(layout, quantity="custom", unit=other_unit)
+
+    assert target.is_compatible_with(other) is compatible
+    assert other.is_compatible_with(target) is compatible
+    assert (target == other) is (unit == other_unit)
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        pytest.param("quantity", "other", id="different-quantity"),
+        pytest.param("description", "other", id="different-description"),
+        pytest.param("num_subtargets", 2, id="different-num-subtargets"),
+    ],
+)
+def test_unit_aliases_do_not_override_other_metadata(
+    energy_target_config: DictConfig,
+    field: Literal["quantity", "description", "num_subtargets"],
+    value: str | int,
+) -> None:
+    energy_target_config.unit = "eV/A"
+    target = get_generic_target_info("target", energy_target_config)
+    energy_target_config.unit = "eV/angstrom"
+    energy_target_config[field] = value
+    other = get_generic_target_info("target", energy_target_config)
+
+    assert not target.is_compatible_with(other)
+    assert not other.is_compatible_with(target)

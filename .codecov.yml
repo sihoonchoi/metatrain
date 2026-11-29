@@ -19,6 +19,16 @@ component_management:
   individual_components:
 
     # stable architectures
+    - component_id: composition
+      name: Composition
+      paths:
+        - "src/metatrain/composition/.*"
+    
+    - component_id: scaler
+      name: Scaler
+      paths:
+        - "src/metatrain/scaler/.*"
+
     - component_id: gap
       name: GAP
       paths:
@@ -60,15 +70,20 @@ component_management:
       paths:
         - "src/metatrain/experimental/mace/.*"
 
-    - component_id: phace
-      name: PhACE
+    - component_id: space
+      name: SPACE
       paths:
-        - "src/metatrain/experimental/phace/.*"
+        - "src/metatrain/experimental/space/.*"
 
     - component_id: dpa3
       name: DPA3
       paths:
         - "src/metatrain/experimental/dpa3/.*"
+
+    - component_id: lorem
+      name: LOREM
+      paths:
+        - "src/metatrain/experimental/lorem/.*"
 
 ignore:
   # no need to report coverage of the test code themself
@@ -78,5 +93,8 @@ ignore:
   - "src/metatrain/utils/distributed/.*"
   # auto-generated
   - "src/metatrain/_version.py"
+  # Folders in extenders, which implement particular extenders
+  # that are tested separately.
+  - "src/metatrain/utils/extenders/.*/.*"
 
 comment: false

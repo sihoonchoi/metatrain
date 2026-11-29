@@ -1,7 +1,9 @@
 import contextlib
 import copy
+import json
 import logging
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Union
 
@@ -9,6 +11,7 @@ import ase.data
 import metatensor.torch as mts
 import torch
 from deepmd.pt.model.model import get_standard_model
+from deepmd.pt.utils.nlist import extend_input_and_build_neighbor_list
 from metatensor.torch import Labels, TensorBlock, TensorMap
 from metatomic.torch import (
     AtomisticModel,
@@ -19,13 +22,15 @@ from metatomic.torch import (
     System,
 )
 
-from metatrain.utils.abc import ModelInterface
-from metatrain.utils.additive import CompositionModel
+from metatrain.utils.abc import ModelInterface, common_upgrade_checkpoint
+from metatrain.utils.architectures import get_default_hypers
 from metatrain.utils.data import TargetInfo
+from metatrain.utils.data.atom_pair_helpers import check_no_atom_pair_targets
 from metatrain.utils.data.dataset import DatasetInfo
+from metatrain.utils.data.target_info import get_features_info
 from metatrain.utils.dtype import dtype_to_str
+from metatrain.utils.hypers import raise_if_hypers_mismatch
 from metatrain.utils.metadata import merge_metadata
-from metatrain.utils.scaler import Scaler
 from metatrain.utils.sum_over_atoms import sum_over_atoms
 
 from . import checkpoints
@@ -35,6 +40,7 @@ from .modules.structures import concatenate_structures
 
 _PRECISION_INT_TO_DTYPE = {32: torch.float32, 64: torch.float64}
 _INT_TO_DEEPMD_PREC = {32: "float32", 64: "float64"}
+_DEEPMD_PREC_TO_INT = {v: k for k, v in _INT_TO_DEEPMD_PREC.items()}
 
 
 @contextlib.contextmanager
@@ -82,7 +88,7 @@ def _register_untracked_tensors(model: torch.nn.Module) -> None:
 
 
 class DPA3(ModelInterface[ModelHypers]):
-    __checkpoint_version__ = 2
+    __checkpoint_version__ = 5
     __supported_devices__ = ["cuda", "cpu"]
     __supported_dtypes__ = [torch.float32, torch.float64]
     __default_metadata__ = ModelMetadata(
@@ -96,10 +102,13 @@ class DPA3(ModelInterface[ModelHypers]):
         }
     )
 
-    component_labels: Dict[str, List[List[Labels]]]  # torchscript needs this
+    key_labels: Dict[str, Labels]
+    component_labels: Dict[str, List[List[Labels]]]
+    property_labels: Dict[str, List[Labels]]
 
     def __init__(self, hypers: ModelHypers, dataset_info: DatasetInfo) -> None:
         super().__init__(hypers, dataset_info, self.__default_metadata__)
+        check_no_atom_pair_targets(dataset_info.targets, self.__class__.__name__)
         self.atomic_types = dataset_info.atomic_types
 
         # Resolve precision: descriptor.precision is the authority.
@@ -117,11 +126,6 @@ class DPA3(ModelInterface[ModelHypers]):
             )
         self.dtype: torch.dtype = _PRECISION_INT_TO_DTYPE[desc_prec]
 
-        self.requested_nl = NeighborListOptions(
-            cutoff=self.hypers["descriptor"]["repflow"]["e_rcut"],
-            full_list=True,
-            strict=True,
-        )
         self.targets_keys = list(dataset_info.targets.keys())[0]
 
         # Pretrained model loading: if dpa3_model is provided, load it
@@ -129,30 +133,100 @@ class DPA3(ModelInterface[ModelHypers]):
         self.loaded_dpa3 = self.hypers.get("dpa3_model") is not None
         self._loaded_out_bias: Optional[torch.Tensor] = None
         self._loaded_out_std: Optional[torch.Tensor] = None
-
         if self.loaded_dpa3:
             dpa3_model = self.hypers["dpa3_model"]
             if isinstance(dpa3_model, (str, Path)):
-                loaded = torch.load(str(dpa3_model), weights_only=False)
-            elif isinstance(dpa3_model, torch.nn.Module):
-                loaded = dpa3_model
-            else:
-                raise ValueError(
-                    "The 'dpa3_model' hyper must be a file path or a torch.nn.Module."
+                loaded = torch.load(
+                    str(dpa3_model),
+                    weights_only=False,
+                    map_location=torch.device("cpu"),
                 )
-
-            # If loaded is a dict (deepmd-kit checkpoint), extract the model.
-            if isinstance(loaded, dict):
-                if "model" in loaded:
-                    loaded = loaded["model"]
-                else:
+                state_dict = loaded.get("model") if isinstance(loaded, dict) else None
+                if not isinstance(state_dict, dict) or "_extra_state" not in state_dict:
                     raise ValueError(
-                        "Cannot find 'model' key in the checkpoint dict. "
-                        "Expected a deepmd-kit checkpoint or a saved Module."
+                        f"'{dpa3_model}' is not a deepmd-kit training checkpoint. "
+                        f"Use the checkpoint distributed by deepmd-kit (for "
+                        f"example 'DPA-3.3-1M.pt') directly without freezing it via "
+                        f"'dp --pt freeze'."
                     )
 
-            # Normalize to CPU; .to(device) during training moves to GPU.
-            self.model = loaded.cpu()
+                params = state_dict["_extra_state"]["model_params"]
+                if "model_dict" not in params:
+                    # Very rare case: a single-task dpa3 model
+                    cfg, prefix = params, "model.Default."
+                    branch = None
+                else:
+                    # A pretrained dpa3 model is usually a multi-task checkpoint
+                    # with branches
+                    branch = hypers["dpa3_model_branch"]
+                    available = sorted(params["model_dict"])
+                    if branch is None:
+                        raise ValueError(
+                            f"The pretrained DPA3 model has multiple branches. "
+                            f"Please specify the branch to load via the "
+                            f"'dpa3_model_branch' hyperparameter. Available "
+                            f"branches: {', '.join(available)}"
+                        )
+                    elif branch not in params["model_dict"]:
+                        raise ValueError(
+                            f"The specified branch '{branch}' is not available in "
+                            f"the pretrained DPA3 model. "
+                            f"Available branches: {', '.join(available)}"
+                        )
+                    cfg = params["model_dict"][branch]
+                    prefix = f"model.{branch}."
+                with _build_on_cpu():
+                    self.model = get_standard_model(cfg)
+                # Update the atomic types extracted from the dataset with the types
+                # from the pretrained model
+                dataset_info.atomic_types = [
+                    ase.data.atomic_numbers[element] for element in cfg["type_map"]
+                ]
+                self.atomic_types = dataset_info.atomic_types
+                branch_state_dict = {
+                    k[len(prefix) :]: v
+                    for k, v in state_dict.items()
+                    if k.startswith(prefix)
+                }
+                missing, unexpected = self.model.load_state_dict(
+                    branch_state_dict, strict=False
+                )
+                real = [k for k in missing + unexpected if "_extra_state" not in k]
+                if real:
+                    if branch is not None:
+                        raise RuntimeError(
+                            f"state_dict mismatch for branch {branch}: {real[:5]}"
+                        )
+                    else:
+                        raise RuntimeError(f"state_dict mismatch: {real[:5]}")
+            elif isinstance(dpa3_model, torch.nn.Module):
+                self.model = dpa3_model.cpu()
+            elif isinstance(dpa3_model, dict):
+                # An already-extracted deepmd-kit multi-task model
+                with _build_on_cpu():
+                    self.model = get_standard_model(dpa3_model)
+                self.model._metatrain_extracted_scaleshift = True
+            else:
+                raise ValueError(
+                    "The 'dpa3_model' hyper must be a file path or a torch.nn.Module "
+                    "or a dict."
+                )
+
+            self._deepmd_cfg = json.loads(self.model.get_model_def_script())
+            cfg = self._deepmd_cfg
+            self.hypers["descriptor"]["precision"] = _DEEPMD_PREC_TO_INT[
+                cfg["descriptor"]["precision"]
+            ]
+            self.hypers["fitting_net"]["precision"] = _DEEPMD_PREC_TO_INT[
+                cfg["fitting_net"]["precision"]
+            ]
+            self.hypers["descriptor"]["repflow"]["e_rcut"] = cfg["descriptor"][
+                "repflow"
+            ]["e_rcut"]
+            self.dtype = _PRECISION_INT_TO_DTYPE[self.hypers["descriptor"]["precision"]]
+            self.atomic_types = [ase.data.atomic_numbers[s] for s in cfg["type_map"]]
+            dataset_info.atomic_types = self.atomic_types
+
             _register_untracked_tensors(self.model)
 
             # Extract output bias and std from the atomic model, then zero
@@ -173,6 +247,10 @@ class DPA3(ModelInterface[ModelHypers]):
             type_map = [ase.data.chemical_symbols[z] for z in self.atomic_types]
             # deepmd-kit expects precision as strings; convert at the boundary.
             deepmd_hypers: Dict[str, Any] = copy.deepcopy(dict(hypers))
+            # The following two keys are only used in metatrain; deepmd-kit does not
+            # recognize it.
+            deepmd_hypers.pop("dpa3_model", None)
+            deepmd_hypers.pop("dpa3_model_branch", None)
             deepmd_hypers["type_map"] = type_map
             deepmd_hypers["descriptor"]["precision"] = _INT_TO_DEEPMD_PREC[desc_prec]
             deepmd_hypers["fitting_net"]["precision"] = _INT_TO_DEEPMD_PREC[fit_prec]
@@ -180,32 +258,25 @@ class DPA3(ModelInterface[ModelHypers]):
                 self.model = get_standard_model(deepmd_hypers)
             _register_untracked_tensors(self.model)
 
-        self.scaler = Scaler(hypers={}, dataset_info=dataset_info)
-        self.outputs: Dict[str, ModelOutput] = {}
-        self.single_label = Labels.single()
+        self._last_layer_feature_size = int(
+            self.model.atomic_model.fitting_net.neuron[-1]
+        )
+
+        self.outputs: Dict[str, TargetInfo] = {}
 
         self.num_properties: Dict[str, Dict[str, int]] = {}
 
-        self.key_labels: Dict[str, Labels] = {}
-        self.component_labels: Dict[str, List[List[Labels]]] = {}
-        self.property_labels: Dict[str, List[Labels]] = {}
+        self.register_buffer("key_labels", {})
+        self.register_buffer("component_labels", {})
+        self.register_buffer("property_labels", {})
         for target_name, target in dataset_info.targets.items():
             self._add_output(target_name, target)
 
-        composition_model = CompositionModel(
-            hypers={},
-            dataset_info=DatasetInfo(
-                length_unit=dataset_info.length_unit,
-                atomic_types=self.atomic_types,
-                targets={
-                    target_name: target_info
-                    for target_name, target_info in dataset_info.targets.items()
-                    if CompositionModel.is_valid_target(target_name, target_info)
-                },
-            ),
+        self.requested_nl = NeighborListOptions(
+            cutoff=self.hypers["descriptor"]["repflow"]["e_rcut"],
+            full_list=True,
+            strict=True,
         )
-        additive_models = [composition_model]
-        self.additive_models = torch.nn.ModuleList(additive_models)
 
     def _add_output(self, target_name: str, target: TargetInfo) -> None:
         if not target.is_scalar:
@@ -218,11 +289,17 @@ class DPA3(ModelInterface[ModelHypers]):
         self.property_labels[target_name] = [
             block.properties for block in target.layout.blocks()
         ]
-        self.outputs[target_name] = ModelOutput(
-            quantity=target.quantity,
-            unit=target.unit,
+        self.outputs[target_name] = target
+        features_name = self._last_layer_features_name(target_name)
+        self.outputs[features_name] = get_features_info(
+            self._last_layer_feature_size,
             sample_kind="atom",
+            description=f"last-layer features for {target_name}",
         )
+
+    @staticmethod
+    def _last_layer_features_name(target_name: str) -> str:
+        return f"mtt::aux::{target_name.replace('mtt::', '')}_last_layer_features"
 
     def get_rcut(self):
         return self.model.atomic_model.get_rcut()
@@ -256,8 +333,7 @@ class DPA3(ModelInterface[ModelHypers]):
         """Pure-tensor forward pass for compilation preparation.
 
         Takes pre-processed batch tensors and returns raw per-atom energies
-        as a flat dictionary.  This bypasses System/TensorMap creation and
-        the scaler/additive models, making it suitable for FX tracing.
+        as a flat dictionary.
 
         :param positions: Padded positions [batch, max_atoms, 3].
         :param atype: Deepmd-kit type indices [batch, max_atoms] (already
@@ -285,6 +361,65 @@ class DPA3(ModelInterface[ModelHypers]):
 
         return result
 
+    @torch.jit.unused
+    def _forward_from_batch_with_grad(
+        self,
+        positions: torch.Tensor,
+        atype: torch.Tensor,
+        box: Optional[torch.Tensor],
+    ) -> Dict[str, torch.Tensor]:
+        """Run deepmd-kit with autograd enabled in eager no-grad contexts."""
+        with torch.enable_grad():
+            return self._forward_from_batch(positions, atype, box)
+
+    def _forward_embedding_from_batch(
+        self,
+        positions: torch.Tensor,
+        atype: torch.Tensor,
+        box: Optional[torch.Tensor],
+    ) -> Dict[str, torch.Tensor]:
+        """Return DPA3 fitting features without changing the model mode.
+
+        Deepmd-kit's public ``model.forward_embedding`` API is restricted to
+        evaluation mode, while metatrain models must also provide last-layer
+        features when ``forward`` is called in training mode. Prepare the
+        deepmd-kit inputs here and call the atomic-model embedding API directly
+        to avoid changing the model mode inside ``forward``.
+        """
+        coord, cast_box, fparam, aparam, _ = self.model._input_type_cast(
+            positions,
+            box=box,
+            fparam=None,
+            aparam=None,
+        )
+        (
+            extended_coord,
+            extended_atype,
+            mapping,
+            nlist,
+        ) = extend_input_and_build_neighbor_list(
+            coord,
+            atype,
+            self.model.get_rcut(),
+            self.model.get_sel(),
+            mixed_types=True,
+            box=cast_box,
+        )
+        extended_coord = extended_coord.view(extended_atype.shape[0], -1, 3)
+        nlist = self.model.format_nlist(
+            extended_coord,
+            extended_atype,
+            nlist,
+        )
+        return self.model.atomic_model.forward_embedding(
+            extended_coord,
+            extended_atype,
+            nlist,
+            mapping=mapping,
+            fparam=fparam,
+            aparam=aparam,
+        )
+
     def forward(
         self,
         systems: List[System],
@@ -295,24 +430,6 @@ class DPA3(ModelInterface[ModelHypers]):
             return {}
 
         device = systems[0].positions.device
-
-        if self.single_label.values.device != device:
-            self.single_label = self.single_label.to(device)
-            self.key_labels = {
-                output_name: label.to(device)
-                for output_name, label in self.key_labels.items()
-            }
-            self.component_labels = {
-                output_name: [
-                    [labels.to(device) for labels in components_block]
-                    for components_block in components_tmap
-                ]
-                for output_name, components_tmap in self.component_labels.items()
-            }
-            self.property_labels = {
-                output_name: [labels.to(device) for labels in properties_tmap]
-                for output_name, properties_tmap in self.property_labels.items()
-            }
 
         return_dict: Dict[str, TensorMap] = {}
 
@@ -327,11 +444,6 @@ class DPA3(ModelInterface[ModelHypers]):
         else:
             box = cells
 
-        raw = self._forward_from_batch(positions, atype, box)
-
-        atomic_properties: Dict[str, TensorMap] = {}
-        blocks: List[TensorBlock] = []
-
         values = torch.stack([system_index, atom_index], dim=0).transpose(0, 1)
         invariant_coefficients = Labels(
             names=["system", "atom"], values=values.to(device)
@@ -340,65 +452,82 @@ class DPA3(ModelInterface[ModelHypers]):
         # Use species to identify real atoms (>=0) vs padding (-1).
         # This is robust across platforms, unlike energy-magnitude thresholding
         # which can incorrectly mask real atoms with near-zero initial energies.
-        batch_size, max_atoms = species.shape
-        atom_energy = raw["atom_energy"].reshape(batch_size, max_atoms)
         mask = species >= 0
-        atomic_property_tensor = atom_energy[mask].unsqueeze(-1)
 
-        blocks.append(
-            TensorBlock(
-                values=atomic_property_tensor,
-                samples=invariant_coefficients,
-                components=self.component_labels[self.targets_keys][0],
-                properties=self.property_labels[self.targets_keys][0].to(device),
+        if self.targets_keys in outputs:
+            # deepmd-kit obtains forces and virials through autograd inside its
+            # forward. Eager LLPR covariance collection can run under no-grad, so
+            # gradients need to be re-enabled locally in that case.
+            if torch.jit.is_scripting():
+                raw = self._forward_from_batch(positions, atype, box)
+            else:
+                raw = self._forward_from_batch_with_grad(positions, atype, box)
+
+            batch_size, max_atoms = species.shape
+            atom_energy = raw["atom_energy"].reshape(batch_size, max_atoms)
+            atomic_property = TensorMap(
+                self.key_labels[self.targets_keys],
+                [
+                    TensorBlock(
+                        values=atom_energy[mask].unsqueeze(-1),
+                        samples=invariant_coefficients,
+                        components=self.component_labels[self.targets_keys][0],
+                        properties=self.property_labels[self.targets_keys][0],
+                    )
+                ],
             )
-        )
 
-        atomic_properties[self.targets_keys] = TensorMap(
-            self.key_labels[self.targets_keys].to(device), blocks
-        )
-
-        if selected_atoms is not None:
-            for output_name, tmap in atomic_properties.items():
-                atomic_properties[output_name] = mts.slice(
-                    tmap, axis="samples", selection=selected_atoms
+            if selected_atoms is not None:
+                atomic_property = mts.slice(
+                    atomic_property, axis="samples", selection=selected_atoms
                 )
 
-        for output_name, atomic_property in atomic_properties.items():
-            if outputs[output_name].sample_kind == "atom":
-                return_dict[output_name] = atomic_property
+            if outputs[self.targets_keys].sample_kind == "atom":
+                return_dict[self.targets_keys] = atomic_property
             else:
                 # sum the atomic property to get the total property
-                return_dict[output_name] = sum_over_atoms(atomic_property)
+                return_dict[self.targets_keys] = sum_over_atoms(atomic_property)
 
-        if not self.training:
-            # at evaluation, we also introduce the scaler and additive contributions
-            return_dict = self.scaler(
-                systems,
-                return_dict,
-                selected_atoms=selected_atoms,
-                use_per_target_scales=True,
-                use_per_property_scales=True,
-            )
-            for additive_model in self.additive_models:
-                outputs_for_additive_model: Dict[str, ModelOutput] = {}
-                for name, output in outputs.items():
-                    if name in additive_model.outputs:
-                        outputs_for_additive_model[name] = output
-                additive_contributions = additive_model(
-                    systems,
-                    outputs_for_additive_model,
-                    selected_atoms,
-                )
-                for name in additive_contributions:
-                    return_dict[name] = mts.add(
-                        return_dict[name],
-                        additive_contributions[name],
+        features_name = self._last_layer_features_name(self.targets_keys)
+        if features_name in outputs:
+            # The embedding path does not return energies. When both outputs are
+            # requested, energy and features therefore require separate calls,
+            # which rebuild the neighbor list and descriptor.
+            embedding = self._forward_embedding_from_batch(positions, atype, box)
+            atomic_features = embedding["atomic_feature"][mask]
+            features_layout = self.outputs[features_name].layout
+            features_block = features_layout.block(0)
+            features = TensorMap(
+                features_layout.keys.to(device),
+                [
+                    TensorBlock(
+                        values=atomic_features,
+                        samples=invariant_coefficients,
+                        components=[],
+                        properties=features_block.properties.to(device),
                     )
+                ],
+            )
+            if selected_atoms is not None:
+                features = mts.slice(features, axis="samples", selection=selected_atoms)
+            if outputs[features_name].sample_kind == "system":
+                features = sum_over_atoms(features)
+            return_dict[features_name] = features
 
         return return_dict
 
-    def restart(self, dataset_info: DatasetInfo) -> "DPA3":
+    def restart(
+        self,
+        dataset_info: DatasetInfo,
+        model_hypers: Optional[Mapping[str, Any]] = None,
+    ) -> "DPA3":
+
+        if model_hypers is not None:
+            default_hypers = get_default_hypers("experimental.dpa3")["model"]
+            raise_if_hypers_mismatch(
+                self.hypers, model_hypers, default_hypers=default_hypers
+            )
+
         # merge old and new dataset info
         merged_info = self.dataset_info.union(dataset_info)
         new_atomic_types = [
@@ -409,7 +538,6 @@ class DPA3(ModelInterface[ModelHypers]):
             for key, value in merged_info.targets.items()
             if key not in self.dataset_info.targets
         }
-        self.has_new_targets = len(new_targets) > 0
 
         if len(new_atomic_types) > 0:
             raise ValueError(
@@ -422,20 +550,6 @@ class DPA3(ModelInterface[ModelHypers]):
             self._add_output(target_name, target)
 
         self.dataset_info = merged_info
-
-        # restart the composition and scaler models
-        self.additive_models[0].restart(
-            dataset_info=DatasetInfo(
-                length_unit=dataset_info.length_unit,
-                atomic_types=self.atomic_types,
-                targets={
-                    target_name: target_info
-                    for target_name, target_info in dataset_info.targets.items()
-                    if CompositionModel.is_valid_target(target_name, target_info)
-                },
-            ),
-        )
-        self.scaler.restart(dataset_info)
 
         return self
 
@@ -468,8 +582,6 @@ class DPA3(ModelInterface[ModelHypers]):
         dtype = next(model.model.parameters()).dtype
 
         model.to(dtype).load_state_dict(model_state_dict)
-        model.additive_models[0].sync_tensor_maps()
-        model.scaler.sync_tensor_maps()
 
         # Loading the metadata from the checkpoint
         metadata = checkpoint.get("metadata", None)
@@ -484,25 +596,15 @@ class DPA3(ModelInterface[ModelHypers]):
             raise ValueError(f"unsupported dtype {dtype} for DPA3")
 
         # Make sure the model is all in the same dtype
-        # For example, after training, the additive models could still be in
-        # float64
         self.to(dtype)
 
-        # Additionally, the composition model contains some `TensorMap`s that cannot
-        # be registered correctly with Pytorch. This function moves them:
-
-        self.additive_models[0].weights_to(torch.device("cpu"), torch.float64)
-
-        interaction_ranges = [self.hypers["descriptor"]["repflow"]["e_rcut"]]
-        for additive_model in self.additive_models:
-            if hasattr(additive_model, "cutoff_radius"):
-                interaction_ranges.append(additive_model.cutoff_radius)
-        interaction_range = max(interaction_ranges)
-
         capabilities = ModelCapabilities(
-            outputs=self.outputs,
+            outputs={
+                name: info.to_model_output(sample_kind="atom")
+                for name, info in self.outputs.items()
+            },
             atomic_types=self.atomic_types,
-            interaction_range=interaction_range,
+            interaction_range=self.hypers["descriptor"]["repflow"]["e_rcut"],
             length_unit=self.dataset_info.length_unit,
             supported_devices=self.__supported_devices__,
             dtype=dtype_to_str(dtype),
@@ -515,30 +617,26 @@ class DPA3(ModelInterface[ModelHypers]):
         return AtomisticModel(self.eval(), metadata, capabilities)
 
     @classmethod
-    def upgrade_checkpoint(cls, checkpoint: Dict) -> Dict:
-        for v in range(1, cls.__checkpoint_version__):
-            if checkpoint["model_ckpt_version"] == v:
-                update = getattr(checkpoints, f"model_update_v{v}_v{v + 1}")
-                update(checkpoint)
-                checkpoint["model_ckpt_version"] = v + 1
+    def upgrade_checkpoint(
+        cls, checkpoint: dict[str, Any], version: Optional[int] = None
+    ) -> dict[str, Any]:
+        return common_upgrade_checkpoint(
+            checkpoint, version, cls.__checkpoint_version__, "model", checkpoints
+        )
 
-        if checkpoint["model_ckpt_version"] != cls.__checkpoint_version__:
-            raise RuntimeError(
-                f"Unable to upgrade the checkpoint: the checkpoint is using model "
-                f"version {checkpoint['model_ckpt_version']}, while the current model "
-                f"version is {cls.__checkpoint_version__}."
-            )
-
-        return checkpoint
-
-    def get_checkpoint(self) -> Dict:
+    def get_checkpoint(
+        self, best_model_state_dict: Optional[dict[str, Any]] = None
+    ) -> Dict:
         model_state_dict = self.state_dict()
         hypers = dict(self.hypers)
 
         # deepmd-kit modules contain locally-defined classes (e.g.
         # make_embedding_network.<locals>.EN) that cannot be pickled.
         # Never store a Module in hypers; state_dict captures all weights.
-        hypers.pop("dpa3_model", None)
+        if hasattr(self, "_deepmd_cfg"):
+            hypers["dpa3_model"] = self._deepmd_cfg
+        else:
+            hypers.pop("dpa3_model", None)
 
         checkpoint = {
             "architecture_name": "experimental.dpa3",
@@ -551,11 +649,11 @@ class DPA3(ModelInterface[ModelHypers]):
             "epoch": None,
             "best_epoch": None,
             "model_state_dict": model_state_dict,
-            "best_model_state_dict": None,
+            "best_model_state_dict": best_model_state_dict or model_state_dict,
         }
         return checkpoint
 
-    def supported_outputs(self) -> Dict[str, ModelOutput]:
+    def supported_outputs(self) -> Dict[str, TargetInfo]:
         return self.outputs
 
     def get_fixed_composition_weights(self) -> dict[str, dict[int, float]]:
@@ -587,8 +685,14 @@ class DPA3(ModelInterface[ModelHypers]):
             return {}
         # out_std shape: [n_out, ntypes, max_out_size]
         std = self._loaded_out_std[0, :, 0]  # [ntypes]
-        return {
-            self.targets_keys: {
-                z: std[i].item() for i, z in enumerate(self.atomic_types)
-            }
-        }
+        # The Scaler only accepts a scalar fixed weight for per-structure
+        # targets such as the energy, so a per-type std cannot be represented.
+        if not torch.all(std == std[0]):
+            raise NotImplementedError(
+                "Loaded DPA3 models with non-uniform per-type 'out_std' are "
+                "not supported. Currently, the std values are all 1.0 in all "
+                "pretrained DPA3 models. This might change in the future if "
+                "new models are trained to predict properties except from "
+                "the energy."
+            )
+        return {self.targets_keys: std[0].item()}

@@ -39,6 +39,7 @@ def _make_model_and_systems():
         length_unit="Angstrom", atomic_types=[1, 6, 7, 8], targets=targets
     )
     model = DPA3(hypers, dataset_info)
+    model.to(torch.float64)
 
     systems = read_systems(DATASET_PATH)[:3]
     systems = [s.to(torch.float64) for s in systems]
@@ -55,7 +56,7 @@ def test_forward_from_batch_matches_forward():
     # Standard forward
     out = model(
         systems,
-        {"mtt::U0": ModelOutput(quantity="energy", unit="", sample_kind="system")},
+        {"mtt::U0": ModelOutput(unit="", sample_kind="system")},
     )
     # Verify the standard forward works
     assert out["mtt::U0"].block().values.numel() > 0

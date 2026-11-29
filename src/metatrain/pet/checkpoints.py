@@ -2,7 +2,8 @@ import metatensor.torch as mts
 import torch
 from metatensor.torch import Labels, TensorBlock, TensorMap
 
-from metatrain.utils.scaler.checkpoints import update_per_property_scales
+from metatrain.scaler.checkpoints import update_per_property_scales
+from metatrain.utils.data.atomic_basis_helpers import densify_atomic_basis_dataset_info
 
 
 ###########################
@@ -285,9 +286,173 @@ def model_update_v12_v13(checkpoint: dict) -> None:
     """
     Update a v12 checkpoint to v13.
 
+    Adds per-property scales to comply with the scaler changes introduced in
+    https://github.com/metatensor/metatrain/pull/1107.
+
     :param checkpoint: The checkpoint to update.
     """
     update_per_property_scales(checkpoint)
+
+
+def model_update_v13_v14(checkpoint: dict) -> None:
+    """
+    Update a v13 checkpoint to v14.
+
+    Old checkpoints used the main ``cutoff_width`` as the taper width of the
+    adaptive cutoff scheme. Pin ``cutoff_width_adaptive`` to that value so
+    reload behaviour matches what they were trained with. New trainings
+    default to ``1.0`` via ``ModelHypers``.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    if "cutoff_width_adaptive" not in checkpoint["model_data"]["model_hypers"]:
+        checkpoint["model_data"]["model_hypers"]["cutoff_width_adaptive"] = checkpoint[
+            "model_data"
+        ]["model_hypers"]["cutoff_width"]
+
+
+def model_update_v14_v15(checkpoint: dict) -> None:
+    """
+    Update a v14 checkpoint to v15.
+
+    Adds the system-conditioning hyperparameters introduced on this version,
+    disabled by default so existing models keep their behaviour.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    hypers = checkpoint["model_data"]["model_hypers"]
+    if "system_conditioning" not in hypers:
+        hypers["system_conditioning"] = False
+    if "max_charge" not in hypers:
+        hypers["max_charge"] = 10
+    if "max_spin_multiplicity" not in hypers:
+        hypers["max_spin_multiplicity"] = 10
+
+
+def model_update_v15_v16(checkpoint: dict) -> None:
+    """
+    Update a v15 checkpoint to v16.
+
+    The pure-PyTorch backend of PET (GNN layers, embedders, heads, last layers, the
+    diagnostic identity modules and the ``species_to_species_index`` buffer) was
+    extracted into a ``PETBackend`` submodule registered as ``self.backend``.
+    These prefixes the affected ``state_dict`` keys with ``backend.``, leaving the
+    additive models, scaler, long-range featurizer and ``finetune_config`` untouched.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    moved_prefixes = (
+        "gnn_layers.",
+        "node_embedders.",
+        "edge_embedder.",
+        "combination_norms.",
+        "combination_mlps.",
+        "node_heads.",
+        "edge_heads.",
+        "node_last_layers.",
+        "edge_last_layers.",
+        "gnn_layers_post_mp_node.",
+        "gnn_layers_post_mp_edge.",
+        "node_backbone.",
+        "edge_backbone.",
+        "species_to_species_index",
+        "system_conditioning.",
+    )
+    for key in ["model_state_dict", "best_model_state_dict"]:
+        if (state_dict := checkpoint.get(key)) is not None:
+            # Rebuild the dict in the original order with the moved keys renamed, so
+            # that the order-sensitive dtype probe in ``load_checkpoint`` keeps working.
+            updated = {}
+            for name, value in state_dict.items():
+                if name.startswith(moved_prefixes):
+                    updated[f"backend.{name}"] = value
+                    if name.startswith("system_conditioning."):
+                        # ``PET`` aliases ``self.system_conditioning`` to the backend
+                        # module, so these entries appear under both names.
+                        updated[name] = value
+                else:
+                    updated[name] = value
+            checkpoint[key] = updated
+
+
+def model_update_v16_v17(checkpoint: dict) -> None:
+    """
+    Update a v16 checkpoint to v17.
+
+    It removes the additive models and scaler from the model checkpoint,
+    as this is now handled by the MetatrainModel wrapper.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    removed_prefixes = (
+        "additive_models.",
+        "scaler.",
+    )
+    for key in ["model_state_dict", "best_model_state_dict"]:
+        if (state_dict := checkpoint.get(key)) is not None:
+            for k in list(state_dict):
+                for prefix in removed_prefixes:
+                    if k.startswith(prefix):
+                        state_dict.pop(k)
+
+    # Before this update, the model stored the dataset_info in a sparse format
+    # for atomic basis targets but worked in the dense format. After this update,
+    # the model works in whatever format the dataset_info is stored in,
+    # so to keep the checkpoint compatible we need to densify the stored dataset_info.
+    checkpoint["model_data"]["dataset_info"] = densify_atomic_basis_dataset_info(
+        checkpoint["model_data"]["dataset_info"]
+    )
+
+
+def model_update_v17_v18(checkpoint: dict) -> None:
+    """
+    Update model checkpoint from version 17 to version 18.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    for key in ["model_state_dict", "best_model_state_dict"]:
+        if (state_dict := checkpoint.get(key)) is None:
+            continue
+
+        # If both model_state_dict and best_model_state_dict point to the same
+        # dict, the upgrade was already applied in the first iteration.
+        if "_mts_helper" in state_dict:
+            continue
+        reference = next(v for v in state_dict.values() if isinstance(v, torch.Tensor))
+        empty_tensor = torch.zeros(0, dtype=reference.dtype, device=reference.device)
+
+        state_dict["_mts_helper"] = empty_tensor
+        state_dict["_extra_state"] = {}
+
+
+def model_update_v18_v19(checkpoint: dict) -> None:
+    """
+    Update model checkpoint from version 18 to version 19.
+
+    Adds the ``smooth_attention_cutoff`` hyperparameter. Models trained before it
+    existed added the logarithm of the cutoff function to all attention scores.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    model_hypers = checkpoint["model_data"]["model_hypers"]
+    if "smooth_attention_cutoff" not in model_hypers:
+        model_hypers["smooth_attention_cutoff"] = False
+
+
+def model_update_v19_v20(checkpoint: dict) -> None:
+    """
+    Update a v19 checkpoint to v20.
+
+    It adds the ``head_type``, ``num_head_layers`` and ``readout_type``
+    hyperparameters, with the values reproducing the previous architecture. The
+    ``state_dict`` is unchanged.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    hypers = checkpoint["model_data"]["model_hypers"]
+    hypers["head_type"] = "per_target"
+    hypers["num_head_layers"] = 2
+    hypers["readout_type"] = None
 
 
 ###########################
@@ -455,3 +620,49 @@ def trainer_update_v12_v13(checkpoint: dict) -> None:
     """
     checkpoint["train_hypers"]["max_atoms_per_batch"] = None
     checkpoint["train_hypers"]["min_atoms_per_batch"] = 0
+
+
+def trainer_update_v13_v14(checkpoint: dict) -> None:
+    """
+    Update trainer checkpoint from version 13 to version 14.
+
+    The ``batch_atom_bounds`` field has been removed from the PET trainer
+    schema (max-atom packing is now done by the sampler). ``batch_atom_bounds``
+    was already inert whenever ``max_atoms_per_batch`` was set (packing
+    disabled the post-hoc filter), so its bounds are only translated into the
+    equivalent ``max_atoms_per_batch`` / ``min_atoms_per_batch`` sampler
+    settings when they were the mechanism actually in effect; otherwise the
+    field is simply dropped.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    train_hypers = checkpoint["train_hypers"]
+    min_bound, max_bound = train_hypers.pop("batch_atom_bounds", [None, None])
+    if train_hypers.get("max_atoms_per_batch") is None:
+        if max_bound is not None:
+            train_hypers["max_atoms_per_batch"] = max_bound
+        if min_bound is not None:
+            train_hypers["min_atoms_per_batch"] = min_bound
+
+
+def trainer_update_v14_v15(checkpoint: dict) -> None:
+    """
+    Deprecate the ``distributed`` hyperparameter.
+
+    So that it doesn't show up in the restarting options.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    train_hypers = checkpoint["train_hypers"]
+    if "distributed" in train_hypers and train_hypers["distributed"] is None:
+        train_hypers.pop("distributed")
+
+
+def trainer_update_v15_v16(checkpoint: dict) -> None:
+    """
+    Adds the extenders hyperparameter to the trainer hypers.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    train_hypers = checkpoint["train_hypers"]
+    train_hypers["extenders"] = {}

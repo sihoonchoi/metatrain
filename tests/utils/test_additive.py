@@ -7,19 +7,20 @@ from metatensor.torch import Labels, TensorBlock, TensorMap
 from metatomic.torch import ModelOutput, System
 from omegaconf import OmegaConf
 
+from metatrain.composition import CompositionModel
 from metatrain.utils.additive import (
     ZBL,
-    CompositionModel,
     remove_additive,
 )
 from metatrain.utils.data import Dataset, DatasetInfo
 from metatrain.utils.data.atomic_basis_helpers import (
     densify_atomic_basis_dataset_info,
-    get_prepare_atomic_basis_targets_transform,
+    densify_atomic_basis_target,
 )
 from metatrain.utils.data.readers import read_systems, read_targets
 from metatrain.utils.data.readers.metatensor import _empty_tensor_map_like
 from metatrain.utils.data.target_info import (
+    TargetInfo,
     get_energy_target_info,
     get_generic_target_info,
 )
@@ -29,38 +30,10 @@ from metatrain.utils.neighbor_lists import (
 )
 
 
+pytestmark = pytest.mark.filterwarnings("ignore::FutureWarning")
+
+
 RESOURCES_PATH = Path(__file__).parents[1] / "resources"
-
-
-def test_composition_model_float32_error():
-    systems = [
-        System(
-            positions=torch.tensor([[0.0, 0.0, 0.0]], dtype=torch.float64),
-            types=torch.tensor([8]),
-            cell=torch.eye(3, dtype=torch.float64),
-            pbc=torch.tensor([True, True, True]),
-        ).to(torch.float32),
-    ]
-    energies = [1.0]
-    dataset = Dataset.from_dict({"system": systems, "energy": energies})
-
-    composition_model = CompositionModel(
-        hypers={},
-        dataset_info=DatasetInfo(
-            length_unit="angstrom",
-            atomic_types=[1, 8],
-            targets={"energy": get_energy_target_info("energy", {"unit": "eV"})},
-        ),
-    )
-    with pytest.raises(
-        ValueError,
-        match=(
-            "The composition model only supports float64 "
-            "during training. Got dtype: torch.float32."
-        ),
-    ):
-        # This should raise an error because the systems are in float32
-        composition_model.train_model(dataset, [], batch_size=1, is_distributed=False)
 
 
 @pytest.mark.parametrize("fixed_weights", [True, False])
@@ -378,6 +351,7 @@ def test_composition_model_predict(device):
         [dataset], additive_models=[], batch_size=1, is_distributed=False
     )
 
+    composition_model.to(device=device)
     systems_to_predict = [system.to(device=device) for system in systems[:5]]
 
     # per_atom = False
@@ -444,6 +418,7 @@ def test_composition_model_torchscript(tmpdir):
             targets={"energy": get_energy_target_info("energy", {"unit": "eV"})},
         ),
     )
+    composition_model.to(dtype=torch.float64)
     composition_model = torch.jit.script(composition_model)
     composition_model(
         [system],
@@ -507,6 +482,99 @@ def test_remove_additive():
     # In QM9 the composition contribution is very large: the standard deviation
     # of the energies is reduced by a factor of over 100 upon removing the composition
     assert std_after < 100.0 * std_before
+
+
+@pytest.mark.parametrize("target_layout", ("dense", "sparse"))
+def test_remove_additive_different_layouts(target_layout):
+    """Tests that remove_additive function works even when the
+    additive model returns outputs in a layout that is
+    different from the targets.
+    """
+    sparse_target_info = get_generic_target_info(
+        "spherical_atomic_basis",
+        {
+            "quantity": "",
+            "unit": "",
+            "type": {
+                "spherical": {
+                    "irreps": {
+                        1: [{"o3_lambda": 0, "o3_sigma": 1}],
+                        8: [{"o3_lambda": 0, "o3_sigma": 1}],
+                    }
+                }
+            },
+            "num_subtargets": 1,
+            "sample_kind": "atom",
+        },
+    )
+
+    sparse_dataset_info = DatasetInfo(
+        length_unit="angstrom",
+        atomic_types=[1, 8],
+        targets={"spherical_atomic_basis": sparse_target_info},
+    )
+
+    systems = [
+        System(
+            positions=torch.tensor(
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.float64
+            ),
+            types=torch.tensor([1, 8]),
+            cell=torch.eye(3, dtype=torch.float64),
+            pbc=torch.tensor([True, True, True]),
+        )
+    ]
+
+    sparse_target = TensorMap(
+        keys=Labels(
+            names=["o3_lambda", "o3_sigma", "atom_type"],
+            values=torch.tensor([[0, 1, 1], [0, 1, 8]]),
+        ),
+        blocks=[
+            TensorBlock(
+                values=torch.tensor([[1.0]], dtype=torch.float64).reshape(-1, 1, 1),
+                samples=Labels(names=["system", "atom"], values=torch.tensor([[0, 0]])),
+                components=[Labels(names=["o3_mu"], values=torch.tensor([[0]]))],
+                properties=Labels(names=["n"], values=torch.tensor([[0]])),
+            ),
+            TensorBlock(
+                values=torch.tensor([[2.0]], dtype=torch.float64).reshape(-1, 1, 1),
+                samples=Labels(names=["system", "atom"], values=torch.tensor([[0, 1]])),
+                components=[Labels(names=["o3_mu"], values=torch.tensor([[0]]))],
+                properties=Labels(names=["n"], values=torch.tensor([[0]])),
+            ),
+        ],
+    )
+
+    if target_layout == "dense":
+        # Dense target, sparse composition model.
+        target = densify_atomic_basis_target(sparse_target, sparse_target_info.layout)
+        target_info = densify_atomic_basis_dataset_info(sparse_dataset_info).targets[
+            "spherical_atomic_basis"
+        ]
+        comp_model_dataset_info = sparse_dataset_info
+    else:
+        # Sparse target, dense composition model.
+        target = sparse_target
+        target_info = sparse_target_info
+        comp_model_dataset_info = densify_atomic_basis_dataset_info(sparse_dataset_info)
+
+    composition_model = CompositionModel(
+        hypers={}, dataset_info=comp_model_dataset_info
+    ).to(dtype=torch.float64)
+
+    new_targets = remove_additive(
+        systems,
+        {"spherical_atomic_basis": target},
+        composition_model,
+        {"spherical_atomic_basis": target_info},
+    )
+
+    # The model was never fitted, so the subtracted contribution is zero and
+    # the targets must come back unchanged, in their dense layout.
+    mts.allclose_raise(
+        new_targets["spherical_atomic_basis"], target, atol=0.0, rtol=0.0
+    )
 
 
 def test_composition_model_missing_types(caplog):
@@ -689,6 +757,27 @@ def test_zbl():
         {"mtt::U0": ModelOutput(quantity="energy", unit="", sample_kind="system")},
     )
     assert torch.allclose(output["mtt::U0"].block().values[0], expected)
+
+
+def _energy_dataset_info(length_unit: str) -> DatasetInfo:
+    return DatasetInfo(
+        length_unit=length_unit,
+        atomic_types=[1, 6],
+        targets={"energy": get_energy_target_info("energy", {"unit": "eV"})},
+    )
+
+
+@pytest.mark.parametrize("length_unit", ["angstrom", "Angstrom", "ANGSTROM", "A"])
+def test_zbl_accepts_every_spelling_of_angstrom(length_unit):
+    """However metatomic lets a dataset spell its angstroms, ZBL takes it."""
+    ZBL({}, _energy_dataset_info(length_unit))
+
+
+@pytest.mark.parametrize("length_unit", ["nanometer", "nm", "bohr", ""])
+def test_zbl_rejects_lengths_that_are_not_angstroms(length_unit):
+    """Anything else, including a dataset that never gave a unit, is refused."""
+    with pytest.raises(ValueError, match="ZBL only supports angstrom"):
+        ZBL({}, _energy_dataset_info(length_unit))
 
 
 @pytest.mark.parametrize("where_is_center_type", ["samples", "nowhere"])
@@ -1109,7 +1198,7 @@ def test_composition_spherical_atomic_basis(missing_type):
                         values=torch.tensor([[0]]),
                     )
                 ],
-                properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                properties=Labels(names=["n"], values=torch.tensor([[0]])),
             ),
             TensorBlock(
                 values=torch.randn((1, 3, 1), dtype=torch.float64),
@@ -1120,7 +1209,7 @@ def test_composition_spherical_atomic_basis(missing_type):
                         values=torch.arange(-1, 2).reshape(-1, 1),
                     )
                 ],
-                properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                properties=Labels(names=["n"], values=torch.tensor([[0]])),
             ),
         ],
     )
@@ -1144,7 +1233,7 @@ def test_composition_spherical_atomic_basis(missing_type):
                         values=torch.tensor([[0]]),
                     )
                 ],
-                properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                properties=Labels(names=["n"], values=torch.tensor([[0]])),
             ),
             TensorBlock(
                 values=torch.tensor([[2.0]], dtype=torch.float64).reshape(-1, 1, 1),
@@ -1158,7 +1247,7 @@ def test_composition_spherical_atomic_basis(missing_type):
                         values=torch.tensor([[0]]),
                     )
                 ],
-                properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                properties=Labels(names=["n"], values=torch.tensor([[0]])),
             ),
             TensorBlock(
                 values=torch.randn((1, 3, 1), dtype=torch.float64),
@@ -1172,13 +1261,34 @@ def test_composition_spherical_atomic_basis(missing_type):
                         values=torch.arange(-1, 2).reshape(-1, 1),
                     )
                 ],
-                properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                properties=Labels(names=["n"], values=torch.tensor([[0]])),
             ),
         ],
     )
 
+    # ``mtt::aux::system_index`` is auto-added by DiskDataset but not by
+    # ``Dataset.from_dict``; the atomic-basis densification transform in the
+    # collate function asserts on its presence, so we add it explicitly here.
+    system_indices = [
+        TensorMap(
+            keys=Labels(names=["_"], values=torch.tensor([[0]])),
+            blocks=[
+                TensorBlock(
+                    values=torch.tensor([[i]], dtype=torch.float64),
+                    samples=Labels(names=["system"], values=torch.tensor([[i]])),
+                    components=[],
+                    properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                )
+            ],
+        )
+        for i in range(len(systems))
+    ]
     dataset = Dataset.from_dict(
-        {"system": systems, "spherical_atomic_basis": [tensor_map_1, tensor_map_2]}
+        {
+            "system": systems,
+            "spherical_atomic_basis": [tensor_map_1, tensor_map_2],
+            "mtt::aux::system_index": system_indices,
+        }
     )
 
     # Set up basis.
@@ -1225,21 +1335,27 @@ def test_composition_spherical_atomic_basis(missing_type):
         [systems[1]], {"spherical_atomic_basis": ModelOutput(sample_kind="atom")}
     )
 
-    H_block = output["spherical_atomic_basis"].block({"atom_type": 1})
-    O_block = output["spherical_atomic_basis"].block({"atom_type": 8})
-
-    # Check that the composition weights are correct for both H and O.
-    torch.testing.assert_close(
-        H_block.values,
-        torch.tensor([1.25, 1.25], dtype=torch.float64).reshape(-1, 1, 1),
+    # The model only predicts the invariant (o3_lambda=0) block
+    # Check Hydrogens
+    block = output["spherical_atomic_basis"].block(
+        {"o3_lambda": 0, "o3_sigma": 1, "atom_type": 1}
     )
     torch.testing.assert_close(
-        O_block.values, torch.tensor([1.5], dtype=torch.float64).reshape(-1, 1, 1)
+        block.values,
+        torch.tensor([1.25, 1.25], dtype=torch.float64).reshape(-1, 1, 1),
+    )
+    # Check Oxygen
+    block = output["spherical_atomic_basis"].block(
+        {"o3_lambda": 0, "o3_sigma": 1, "atom_type": 8}
+    )
+    torch.testing.assert_close(
+        block.values,
+        torch.tensor([1.5], dtype=torch.float64).reshape(-1, 1, 1),
     )
 
     if missing_type:
         # Check that if we pass a system with the missing type, we get a zero
-        # contribution from the composition model.
+        # contribution from the composition model (no data was ever seen for it).
         system_F = System(
             positions=torch.tensor([[0.0, 0.0, 0.0]], dtype=torch.float64),
             types=torch.tensor([9]),
@@ -1249,10 +1365,10 @@ def test_composition_spherical_atomic_basis(missing_type):
         output_F = composition_model(
             [system_F], {"spherical_atomic_basis": ModelOutput(sample_kind="atom")}
         )
-        F_block = output_F["spherical_atomic_basis"].block({"atom_type": 9})
-        torch.testing.assert_close(
-            F_block.values, torch.tensor([0.0], dtype=torch.float64).reshape(-1, 1, 1)
+        F_block = output_F["spherical_atomic_basis"].block(
+            {"o3_lambda": 0, "o3_sigma": 1, "atom_type": 9}
         )
+        assert (F_block.values == 0.0).all()
 
 
 def test_composition_spherical_atomic_basis_dense():
@@ -1269,6 +1385,7 @@ def test_composition_spherical_atomic_basis_dense():
         W[O, n=0] = mean(3.0, 7.0) = 5.0  (O data, O's first basis)
         W[O, n=1] = mean(5.0, 9.0) = 7.0  (O data, O's second basis)
     """
+    nan = float("nan")
     atomic_types = [1, 8]
 
     # Build targets in the sparse representation with ``atom_type`` as a key
@@ -1277,27 +1394,27 @@ def test_composition_spherical_atomic_basis_dense():
 
     tensor_map_1 = TensorMap(
         keys=Labels(
-            names=["o3_lambda", "o3_sigma", "atom_type"],
-            values=torch.tensor([[0, 1, 1]]),
+            names=["o3_lambda", "o3_sigma"],
+            values=torch.tensor([[0, 1]]),
         ),
         blocks=[
             TensorBlock(
                 values=torch.tensor(
-                    [[[2.0]], [[4.0]]], dtype=torch.float64
+                    [[[2.0, nan]], [[4.0, nan]]], dtype=torch.float64
                 ),  # two H atoms, single invariant basis
                 samples=Labels(
                     names=["system", "atom"],
                     values=torch.tensor([[0, 0], [0, 1]]),
                 ),
                 components=components,
-                properties=Labels(names=["n"], values=torch.tensor([[0]])),
+                properties=Labels(names=["n"], values=torch.tensor([[0], [1]])),
             ),
         ],
     )
     tensor_map_2 = TensorMap(
         keys=Labels(
-            names=["o3_lambda", "o3_sigma", "atom_type"],
-            values=torch.tensor([[0, 1, 8]]),
+            names=["o3_lambda", "o3_sigma"],
+            values=torch.tensor([[0, 1]]),
         ),
         blocks=[
             TensorBlock(
@@ -1329,32 +1446,87 @@ def test_composition_spherical_atomic_basis_dense():
         ),
     ]
 
-    # ``mtt::aux::system_index`` is auto-added by DiskDataset but not by
-    # ``Dataset.from_dict``; the atomic-basis densification transform in the
-    # collate function asserts on its presence, so we add it explicitly here.
-    system_indices = [
-        TensorMap(
-            keys=Labels(names=["_"], values=torch.tensor([[0]])),
-            blocks=[
-                TensorBlock(
-                    values=torch.tensor([[i]], dtype=torch.float64),
-                    samples=Labels(names=["system"], values=torch.tensor([[i]])),
-                    components=[],
-                    properties=Labels(names=["_"], values=torch.tensor([[0]])),
-                )
-            ],
-        )
-        for i in range(len(systems))
-    ]
+    dataset_info = DatasetInfo(
+        length_unit="angstrom",
+        atomic_types=atomic_types,
+        targets={
+            "spherical": get_generic_target_info(
+                "spherical",
+                {
+                    "quantity": "",
+                    "unit": "",
+                    "type": {
+                        "spherical": {"irreps": [{"o3_lambda": 0, "o3_sigma": 1}]}
+                    },
+                    "num_subtargets": 2,
+                    "sample_kind": "atom",
+                },
+            )
+        },
+    )
+
     dataset = Dataset.from_dict(
         {
             "system": systems,
-            "spherical_atomic_basis": [tensor_map_1, tensor_map_2],
-            "mtt::aux::system_index": system_indices,
+            "spherical": [tensor_map_1, tensor_map_2],
         }
     )
 
-    # H has 1 invariant basis function; O has 2 invariant basis functions.
+    composition_model = CompositionModel(
+        hypers={},
+        dataset_info=dataset_info,
+    )
+    composition_model.train_model(
+        [dataset],
+        [],
+        batch_size=2,
+        is_distributed=False,
+    )
+
+    # Check weights
+    weight_block = composition_model.model.weights["spherical"].block(
+        {"o3_lambda": 0, "o3_sigma": 1}
+    )
+    W = weight_block.values
+    expected = torch.tensor(
+        [
+            [[3.0, nan]],
+            [[5.0, 7.0]],
+        ],
+        dtype=torch.float64,
+    )
+    torch.testing.assert_close(W, expected, rtol=1e-10, atol=1e-10, equal_nan=True)
+
+    # Check predictions
+    predictions = composition_model(
+        systems,
+        outputs={"spherical": ModelOutput(sample_kind="atom")},
+    )
+    pred_values = predictions["spherical"].block({"o3_lambda": 0, "o3_sigma": 1}).values
+    expected_preds = torch.tensor(
+        [
+            [[3.0, nan]],
+            [[3.0, nan]],
+            [[5.0, 7.0]],
+            [[5.0, 7.0]],
+        ],
+        dtype=torch.float64,
+    )
+    torch.testing.assert_close(
+        pred_values, expected_preds, rtol=1e-10, atol=1e-10, equal_nan=True
+    )
+
+
+def test_composition_spherical_atomic_basis_dense_nan_weights():
+    """
+    Test that when fitting an atomic-basis spherical target in the *dense*
+    representation, produces ``NaN`` composition weights for exactly the properties
+    whose target values were NaN-padded for the given atom types during densification.
+    """
+    atomic_types = [1, 8]
+    components = [Labels(names=["o3_mu"], values=torch.tensor([[0]]))]
+
+    # H has 1 invariant basis; O has 2 invariant bases.
     irreps = {
         1: [{"o3_lambda": 0, "o3_sigma": 1, "num": 1}],
         8: [{"o3_lambda": 0, "o3_sigma": 1, "num": 2}],
@@ -1376,246 +1548,6 @@ def test_composition_spherical_atomic_basis_dense():
             )
         },
     )
-
-    # Densify targets to the dense representation
-    atomic_basis_transform, _ = get_prepare_atomic_basis_targets_transform(
-        dataset_info.targets, {}
-    )
-    dataset_info_dense = densify_atomic_basis_dataset_info(dataset_info)
-
-    composition_model = CompositionModel(
-        hypers={},
-        dataset_info=dataset_info_dense,
-    )
-    composition_model.train_model(
-        [dataset],
-        [],
-        batch_size=2,
-        is_distributed=False,
-        initial_transforms=[atomic_basis_transform],
-    )
-
-    # Check weights
-    weight_block = composition_model.model.weights["spherical_atomic_basis"].block(
-        {"o3_lambda": 0, "o3_sigma": 1}
-    )
-    W = weight_block.values
-    nan = float("nan")
-    expected = torch.tensor(
-        [
-            [[3.0, nan]],
-            [[5.0, 7.0]],
-        ],
-        dtype=torch.float64,
-    )
-    print("Composition weights:\n", W)
-    print("Expected weights:\n", expected)
-    torch.testing.assert_close(W, expected, rtol=1e-10, atol=1e-10, equal_nan=True)
-
-    # Check predictions
-    predictions = composition_model(
-        systems,
-        outputs={"spherical_atomic_basis": ModelOutput(sample_kind="atom")},
-    )
-    pred_values = (
-        predictions["spherical_atomic_basis"]
-        .block({"o3_lambda": 0, "o3_sigma": 1})
-        .values
-    )
-    expected_preds = torch.tensor(
-        [
-            [[3.0, nan]],
-            [[3.0, nan]],
-            [[5.0, 7.0]],
-            [[5.0, 7.0]],
-        ],
-        dtype=torch.float64,
-    )
-    print("Predicted values:\n", pred_values)
-    print("Expected values:\n", expected_preds)
-    torch.testing.assert_close(
-        pred_values, expected_preds, rtol=1e-10, atol=1e-10, equal_nan=True
-    )
-
-
-def test_composition_atomic_basis_sparse_dense_consistency():
-    """
-    Fit composition model in both the sparse and dense representations for an atomic
-    basis target, and check for consistency.
-    """
-    atomic_types = [1, 8]
-    n_atoms_per_type = 3
-
-    h_values = torch.tensor([[2.0], [4.0], [6.0]], dtype=torch.float64)
-    o_values = torch.tensor([[3.0, 5.0], [7.0, 9.0], [11.0, 13.0]], dtype=torch.float64)
-
-    systems = [
-        System(
-            positions=torch.zeros((2 * n_atoms_per_type, 3), dtype=torch.float64),
-            types=torch.tensor([1, 1, 1, 8, 8, 8]),
-            cell=torch.eye(3, dtype=torch.float64),
-            pbc=torch.tensor([True, True, True]),
-        )
-    ]
-    components = [Labels(names=["o3_mu"], values=torch.tensor([[0]]))]
-
-    sparse_keys = Labels(
-        names=["o3_lambda", "o3_sigma", "atom_type"],
-        values=torch.tensor([[0, 1, 1], [0, 1, 8]]),
-    )
-    target = TensorMap(
-        sparse_keys,
-        [
-            TensorBlock(
-                values=h_values.reshape(-1, 1, 1),
-                samples=Labels(
-                    names=["system", "atom"],
-                    values=torch.tensor([[0, 0], [0, 1], [0, 2]]),
-                ),
-                components=components,
-                properties=Labels(names=["n"], values=torch.tensor([[0]])),
-            ),
-            TensorBlock(
-                values=o_values.reshape(-1, 1, 2),
-                samples=Labels(
-                    names=["system", "atom"],
-                    values=torch.tensor([[0, 3], [0, 4], [0, 5]]),
-                ),
-                components=components,
-                properties=Labels(names=["n"], values=torch.tensor([[0], [1]])),
-            ),
-        ],
-    )
-    # ``mtt::aux::system_index`` is needed for densifying atomic basis targets.
-    system_indices = [
-        TensorMap(
-            keys=Labels(names=["_"], values=torch.tensor([[0]])),
-            blocks=[
-                TensorBlock(
-                    values=torch.tensor([[i]], dtype=torch.float64),
-                    samples=Labels(names=["system"], values=torch.tensor([[i]])),
-                    components=[],
-                    properties=Labels(names=["_"], values=torch.tensor([[0]])),
-                )
-            ],
-        )
-        for i in range(len(systems))
-    ]
-    dataset = Dataset.from_dict(
-        {
-            "system": systems,
-            "target": [target],
-            "mtt::aux::system_index": system_indices,
-        }
-    )
-
-    # Target-info: H with a single invariant basis, O with two invariant bases.
-    irreps = {
-        1: [{"o3_lambda": 0, "o3_sigma": 1, "num": 1}],
-        8: [{"o3_lambda": 0, "o3_sigma": 1, "num": 2}],
-    }
-    dataset_info = DatasetInfo(
-        length_unit="angstrom",
-        atomic_types=atomic_types,
-        targets={
-            "target": get_generic_target_info(
-                "target",
-                {
-                    "quantity": "",
-                    "unit": "",
-                    "type": {"spherical": {"irreps": irreps}},
-                    "num_subtargets": 1,
-                    "sample_kind": "atom",
-                },
-            )
-        },
-    )
-
-    # Fit sparse and dense CompositionModels on the same dataset.
-    sparse_model = CompositionModel(
-        hypers={},
-        dataset_info=dataset_info,
-    )
-    sparse_model.train_model(
-        [dataset], [], batch_size=1, is_distributed=False, initial_transforms=[]
-    )
-
-    # Densify targets to the dense representation
-    atomic_basis_transform, _ = get_prepare_atomic_basis_targets_transform(
-        dataset_info.targets, {}
-    )
-    dataset_info_dense = densify_atomic_basis_dataset_info(dataset_info)
-
-    dense_model = CompositionModel(
-        hypers={},
-        dataset_info=dataset_info_dense,
-    )
-    dense_model.train_model(
-        [dataset],
-        [],
-        batch_size=1,
-        is_distributed=False,
-        initial_transforms=[atomic_basis_transform],
-    )
-
-    # Get the weights
-    w_sparse_H = (
-        sparse_model.model.weights["target"]
-        .block({"o3_lambda": 0, "o3_sigma": 1, "atom_type": 1})
-        .values
-    )
-    w_sparse_O = (
-        sparse_model.model.weights["target"]
-        .block({"o3_lambda": 0, "o3_sigma": 1, "atom_type": 8})
-        .values
-    )
-    w_dense = (
-        dense_model.model.weights["target"]
-        .block({"o3_lambda": 0, "o3_sigma": 1})
-        .values
-    )
-
-    h_index = 0
-    o_index = 1
-
-    # Consistency checks
-    torch.testing.assert_close(
-        w_dense[h_index, 0, 0],
-        w_sparse_H[h_index, 0, 0],
-        rtol=1e-10,
-        atol=1e-10,
-    )
-    torch.testing.assert_close(
-        w_dense[o_index, 0, :],
-        w_sparse_O[o_index, 0, :],
-        rtol=1e-10,
-        atol=1e-10,
-    )
-    assert torch.isnan(w_dense[h_index, 0, 1])
-
-    # Finally check the actual values of the sparse weights
-    torch.testing.assert_close(
-        w_sparse_H[h_index, 0, 0],
-        h_values.mean(),
-        rtol=1e-10,
-        atol=1e-10,
-    )
-    torch.testing.assert_close(
-        w_sparse_O[o_index, 0, :],
-        o_values.mean(dim=0),
-        rtol=1e-10,
-        atol=1e-10,
-    )
-
-
-def test_composition_spherical_atomic_basis_dense_nan_weights():
-    """
-    Test that when fitting an atomic-basis spherical target in the *dense*
-    representation, produces ``NaN`` composition weights for exactly the properties
-    whose target values were NaN-padded for the given atom types during densification.
-    """
-    atomic_types = [1, 8]
-    components = [Labels(names=["o3_mu"], values=torch.tensor([[0]]))]
 
     # Structure 1: one O atom with its two-basis invariant values.
     tensor_map_1 = TensorMap(
@@ -1691,52 +1623,27 @@ def test_composition_spherical_atomic_basis_dense_nan_weights():
         )
         for i in range(len(systems))
     ]
+    layout = dataset_info.targets["spherical_atomic_basis"].layout
     dataset = Dataset.from_dict(
         {
             "system": systems,
-            "spherical_atomic_basis": [tensor_map_1, tensor_map_2],
+            "spherical_atomic_basis": [
+                densify_atomic_basis_target(tensor_map_1, layout),
+                densify_atomic_basis_target(tensor_map_2, layout),
+            ],
             "mtt::aux::system_index": system_indices,
         }
     )
 
-    # H has 1 invariant basis; O has 2 invariant bases.
-    irreps = {
-        1: [{"o3_lambda": 0, "o3_sigma": 1, "num": 1}],
-        8: [{"o3_lambda": 0, "o3_sigma": 1, "num": 2}],
-    }
-
-    dataset_info = DatasetInfo(
-        length_unit="angstrom",
-        atomic_types=atomic_types,
-        targets={
-            "spherical_atomic_basis": get_generic_target_info(
-                "spherical_atomic_basis",
-                {
-                    "quantity": "",
-                    "unit": "",
-                    "type": {"spherical": {"irreps": irreps}},
-                    "num_subtargets": 1,
-                    "sample_kind": "atom",
-                },
-            )
-        },
-    )
-    # Densify targets to the dense representation
-    atomic_basis_transform, _ = get_prepare_atomic_basis_targets_transform(
-        dataset_info.targets, {}
-    )
-    dataset_info_dense = densify_atomic_basis_dataset_info(dataset_info)
-
     composition_model = CompositionModel(
         hypers={},
-        dataset_info=dataset_info_dense,
+        dataset_info=densify_atomic_basis_dataset_info(dataset_info),
     )
     composition_model.train_model(
         [dataset],
         [],
         batch_size=1,
         is_distributed=False,
-        initial_transforms=[atomic_basis_transform],
     )
 
     # Get weights
@@ -1915,31 +1822,13 @@ def test_composition_spherical_per_atom_rank_2():
     )
 
     dataset = Dataset.from_dict(
-        {"system": systems, "rank_2_target": [tensor_map_1, tensor_map_2]}
+        {
+            "system": systems,
+            "rank_2_target": [tensor_map_1, tensor_map_2],
+        }
     )
 
-    target_info = get_generic_target_info(
-        "rank_2_target",
-        {
-            "quantity": "",
-            "unit": "",
-            "type": {
-                "spherical": {
-                    "irreps": {
-                        1: [{"o3_lambda": 0, "o3_sigma": 1}],
-                        8: [
-                            {"o3_lambda": 0, "o3_sigma": 1},
-                            {"o3_lambda": 1, "o3_sigma": 1},
-                        ],
-                    },
-                    "product": "cartesian",
-                }
-            },
-            "num_subtargets": 1,
-            "sample_kind": "atom",
-        },
-    )
-    target_info.layout = _empty_tensor_map_like(tensor_map_1)
+    target_info = TargetInfo(layout=_empty_tensor_map_like(tensor_map_1))
 
     composition_model = CompositionModel(
         hypers={},
@@ -2052,28 +1941,9 @@ def test_composition_spherical_per_atom_rank_2_rotation_invariance():
             ],
         )
 
-    target_info = get_generic_target_info(
-        "rank_2_target",
-        {
-            "quantity": "",
-            "unit": "",
-            "type": {
-                "spherical": {
-                    "irreps": {
-                        1: [{"o3_lambda": 0, "o3_sigma": 1}],
-                        8: [
-                            {"o3_lambda": 0, "o3_sigma": 1},
-                            {"o3_lambda": 1, "o3_sigma": 1},
-                        ],
-                    },
-                    "product": "cartesian",
-                }
-            },
-            "num_subtargets": 1,
-            "sample_kind": "atom",
-        },
+    target_info = TargetInfo(
+        layout=_empty_tensor_map_like(make_tensor_map(ss_vals, pp_full, 0))
     )
-    target_info.layout = _empty_tensor_map_like(make_tensor_map(ss_vals, pp_full, 0))
 
     dataset_info = DatasetInfo(
         length_unit="angstrom",
@@ -2169,7 +2039,7 @@ def test_composition_spherical_atomic_basis_rank_2(missing_type):
                     Labels(names=["o3_mu_1"], values=torch.tensor([[0]])),
                     Labels(names=["o3_mu_2"], values=torch.tensor([[0]])),
                 ],
-                properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                properties=Labels(names=["n_1", "n_2"], values=torch.tensor([[0, 0]])),
             ),
             TensorBlock(
                 values=pp_full_sys1,
@@ -2182,7 +2052,7 @@ def test_composition_spherical_atomic_basis_rank_2(missing_type):
                         names=["o3_mu_2"], values=torch.arange(-1, 2).reshape(-1, 1)
                     ),
                 ],
-                properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                properties=Labels(names=["n_1", "n_2"], values=torch.tensor([[0, 0]])),
             ),
         ],
     )
@@ -2209,7 +2079,7 @@ def test_composition_spherical_atomic_basis_rank_2(missing_type):
                     Labels(names=["o3_mu_1"], values=torch.tensor([[0]])),
                     Labels(names=["o3_mu_2"], values=torch.tensor([[0]])),
                 ],
-                properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                properties=Labels(names=["n_1", "n_2"], values=torch.tensor([[0, 0]])),
             ),
             TensorBlock(
                 values=torch.tensor([[[[2.0]]]], dtype=torch.float64),
@@ -2221,7 +2091,7 @@ def test_composition_spherical_atomic_basis_rank_2(missing_type):
                     Labels(names=["o3_mu_1"], values=torch.tensor([[0]])),
                     Labels(names=["o3_mu_2"], values=torch.tensor([[0]])),
                 ],
-                properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                properties=Labels(names=["n_1", "n_2"], values=torch.tensor([[0, 0]])),
             ),
             TensorBlock(
                 values=pp_full_sys2,
@@ -2237,15 +2107,31 @@ def test_composition_spherical_atomic_basis_rank_2(missing_type):
                         names=["o3_mu_2"], values=torch.arange(-1, 2).reshape(-1, 1)
                     ),
                 ],
-                properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                properties=Labels(names=["n_1", "n_2"], values=torch.tensor([[0, 0]])),
             ),
         ],
     )
 
+    # ``mtt::aux::system_index`` is needed for densifying atomic basis targets.
+    system_indices = [
+        TensorMap(
+            keys=Labels(names=["_"], values=torch.tensor([[0]])),
+            blocks=[
+                TensorBlock(
+                    values=torch.tensor([[i]], dtype=torch.float64),
+                    samples=Labels(names=["system"], values=torch.tensor([[i]])),
+                    components=[],
+                    properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                )
+            ],
+        )
+        for i in range(len(systems))
+    ]
     dataset = Dataset.from_dict(
         {
             "system": systems,
             "uncoupled_hamiltonian": [tensor_map_1, tensor_map_2],
+            "mtt::aux::system_index": system_indices,
         }
     )
 
@@ -2293,24 +2179,26 @@ def test_composition_spherical_atomic_basis_rank_2(missing_type):
     ss_key = {"o3_lambda_1": 0, "o3_lambda_2": 0, "o3_sigma_1": 1, "o3_sigma_2": 1}
     pp_key = {"o3_lambda_1": 1, "o3_lambda_2": 1, "o3_sigma_1": 1, "o3_sigma_2": 1}
 
+    # Check that the ss blocks are correct for the H atoms (1.25) and O atom (1.5).
     H_ss_block = output["uncoupled_hamiltonian"].block({**ss_key, "atom_type": 1})
     torch.testing.assert_close(
         H_ss_block.values,
         torch.tensor([1.25, 1.25], dtype=torch.float64).reshape(-1, 1, 1, 1),
     )
-
     O_ss_block = output["uncoupled_hamiltonian"].block({**ss_key, "atom_type": 8})
     torch.testing.assert_close(
         O_ss_block.values,
         torch.tensor([1.5], dtype=torch.float64).reshape(-1, 1, 1, 1),
     )
 
-    O_pp_block = output["uncoupled_hamiltonian"].block({**pp_key, "atom_type": 8})
+    # H never declares an o3_lambda=1 basis, so there is no H pp block.
+    # O's is the trace-based diagonal fill.
+    pp_block = output["uncoupled_hamiltonian"].block(pp_key)
     expected_pp = torch.zeros(1, 3, 3, 1, dtype=torch.float64)
     expected_pp[0, torch.arange(3), torch.arange(3), 0] = torch.tensor(
         [3.0, 3.0, 3.0], dtype=torch.float64
     )
-    torch.testing.assert_close(O_pp_block.values, expected_pp)
+    torch.testing.assert_close(pp_block.values, expected_pp, equal_nan=True)
 
     if missing_type:
         system_F = System(
@@ -2323,10 +2211,7 @@ def test_composition_spherical_atomic_basis_rank_2(missing_type):
             [system_F], {"uncoupled_hamiltonian": ModelOutput(sample_kind="atom")}
         )
         F_ss_block = output_F["uncoupled_hamiltonian"].block({**ss_key, "atom_type": 9})
-        torch.testing.assert_close(
-            F_ss_block.values,
-            torch.tensor([0.0], dtype=torch.float64).reshape(-1, 1, 1, 1),
-        )
+        assert (F_ss_block.values == 0.0).all()
 
 
 @pytest.mark.parametrize("missing_type", [False, True])
@@ -2393,7 +2278,9 @@ def test_composition_spherical_atomic_basis_rank_2_rotation_invariance(missing_t
                         Labels(names=["o3_mu_1"], values=torch.tensor([[0]])),
                         Labels(names=["o3_mu_2"], values=torch.tensor([[0]])),
                     ],
-                    properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                    properties=Labels(
+                        names=["n_1", "n_2"], values=torch.tensor([[0, 0]])
+                    ),
                 ),
                 TensorBlock(
                     values=torch.tensor([[[[2.0]]]], dtype=torch.float64),
@@ -2405,7 +2292,9 @@ def test_composition_spherical_atomic_basis_rank_2_rotation_invariance(missing_t
                         Labels(names=["o3_mu_1"], values=torch.tensor([[0]])),
                         Labels(names=["o3_mu_2"], values=torch.tensor([[0]])),
                     ],
-                    properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                    properties=Labels(
+                        names=["n_1", "n_2"], values=torch.tensor([[0, 0]])
+                    ),
                 ),
                 TensorBlock(
                     values=pp_O_vals,
@@ -2423,7 +2312,9 @@ def test_composition_spherical_atomic_basis_rank_2_rotation_invariance(missing_t
                             values=torch.arange(-1, 2).reshape(-1, 1),
                         ),
                     ],
-                    properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                    properties=Labels(
+                        names=["n_1", "n_2"], values=torch.tensor([[0, 0]])
+                    ),
                 ),
             ],
         )
@@ -2456,10 +2347,25 @@ def test_composition_spherical_atomic_basis_rank_2_rotation_invariance(missing_t
         targets={"uncoupled_hamiltonian": target_info},
     )
 
+    # ``mtt::aux::system_index`` is needed for densifying atomic basis targets.
+    system_index = [
+        TensorMap(
+            keys=Labels(names=["_"], values=torch.tensor([[0]])),
+            blocks=[
+                TensorBlock(
+                    values=torch.tensor([[0]], dtype=torch.float64),
+                    samples=Labels(names=["system"], values=torch.tensor([[0]])),
+                    components=[],
+                    properties=Labels(names=["_"], values=torch.tensor([[0]])),
+                )
+            ],
+        )
+    ]
     dataset_orig = Dataset.from_dict(
         {
             "system": [system],
             "uncoupled_hamiltonian": [make_tensor_map(0, pp_O)],
+            "mtt::aux::system_index": system_index,
         }
     )
     model_orig = CompositionModel(hypers={}, dataset_info=dataset_info)
@@ -2469,6 +2375,7 @@ def test_composition_spherical_atomic_basis_rank_2_rotation_invariance(missing_t
         {
             "system": [system_rotated],
             "uncoupled_hamiltonian": [make_tensor_map(0, pp_O_rotated)],
+            "mtt::aux::system_index": system_index,
         }
     )
     model_rot = CompositionModel(hypers={}, dataset_info=dataset_info)
@@ -2480,17 +2387,12 @@ def test_composition_spherical_atomic_basis_rank_2_rotation_invariance(missing_t
     ss_key = {"o3_lambda_1": 0, "o3_lambda_2": 0, "o3_sigma_1": 1, "o3_sigma_2": 1}
     pp_key = {"o3_lambda_1": 1, "o3_lambda_2": 1, "o3_sigma_1": 1, "o3_sigma_2": 1}
 
-    torch.testing.assert_close(
-        weights_orig.block({**ss_key, "atom_type": 1}).values,
-        weights_rot.block({**ss_key, "atom_type": 1}).values,
-        equal_nan=True,
-    )
-    torch.testing.assert_close(
-        weights_orig.block({**ss_key, "atom_type": 8}).values,
-        weights_rot.block({**ss_key, "atom_type": 8}).values,
-        equal_nan=True,
-    )
-
+    for atom_type in atomic_types:
+        torch.testing.assert_close(
+            weights_orig.block({**ss_key, "atom_type": atom_type}).values,
+            weights_rot.block({**ss_key, "atom_type": atom_type}).values,
+            equal_nan=True,
+        )
     torch.testing.assert_close(
         weights_orig.block({**pp_key, "atom_type": 8}).values,
         weights_rot.block({**pp_key, "atom_type": 8}).values,

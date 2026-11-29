@@ -6,11 +6,13 @@ import numpy as np
 import torch
 from metatensor.torch import Labels, TensorBlock, TensorMap, equal_metadata
 from metatomic.torch import ModelOutput
-from omegaconf import DictConfig
+from omegaconf import DictConfig, ListConfig, OmegaConf
 
 # We explicitly import device because otherwise torch.jit.script doesn't
 # recognize the torch.device type
 from torch import device as _torch_device
+
+from metatrain.utils.units import units_are_equivalent
 
 
 class TargetInfo:
@@ -52,8 +54,8 @@ class TargetInfo:
         self._check_layout(layout)
         self.layout = layout
 
-        # verify that `quantity`, `unit` and `description` are valid for metatomic
-        _ = ModelOutput(quantity=quantity, unit=unit, description=description)
+        # verify that `unit` and `description` are valid for metatomic
+        _ = ModelOutput(unit=unit, description=description)
 
         self.quantity = quantity
         self.unit = unit
@@ -97,6 +99,8 @@ class TargetInfo:
         sample_names = self.layout.block(0).samples.names
         if "atom" in sample_names:
             return "atom"
+        elif "first_atom" in sample_names:
+            return "atom_pair"
         else:
             return "system"
 
@@ -109,6 +113,22 @@ class TargetInfo:
     def property_labels(self) -> List[Labels]:
         """The labels of the properties of the target."""
         return [block.properties for block in self.layout.blocks()]
+
+    def to_model_output(self, sample_kind: Optional[str] = None) -> ModelOutput:
+        """The output described by this info, for the capabilities of an exported
+        model.
+
+        :param sample_kind: The sample kind of the output, if it is not the one of the
+            layout, e.g. ``"atom"`` for a per-system target that the model can also
+            give for each atom.
+
+        :return: The ``ModelOutput``.
+        """
+        return ModelOutput(
+            unit=self.unit,
+            sample_kind=self.sample_kind if sample_kind is None else sample_kind,
+            description=self.description,
+        )
 
     def __repr__(self) -> str:
         return (
@@ -135,14 +155,22 @@ class TargetInfo:
 
         :param layout: The layout TensorMap to check.
         """
-
+        valid_sample_names = [
+            "system",
+            "atom",
+            "first_atom",
+            "second_atom",
+            "cell_shift_a",
+            "cell_shift_b",
+            "cell_shift_c",
+        ]
         # examine basic properties of all blocks
         for block in layout.blocks():
             for sample_name in block.samples.names:
-                if sample_name not in ["system", "atom"]:
+                if sample_name not in valid_sample_names:
                     raise ValueError(
                         "The layout ``TensorMap`` of a target should only have samples "
-                        "named 'system' or 'atom', but found "
+                        f"named one of {valid_sample_names} but found "
                         f"'{sample_name}' instead."
                     )
             if len(block.values) != 0:
@@ -296,10 +324,11 @@ class TargetInfo:
                 len(comp.values) for comp in block.components
             ] + [len(block.properties.values)]
 
+    @torch.jit.unused
     def is_compatible_with(self, other: "TargetInfo") -> bool:
         """Check if two targets are compatible.
 
-        Two target infos are compatible if they have the same quantity, unit,
+        Two target infos are compatible if they have the same quantity, same units,
         and layout, except for gradients. This method can be used to check if two
         target infos with the same name can correspond to the same output
         in a model.
@@ -311,7 +340,7 @@ class TargetInfo:
 
         if self.quantity != other.quantity:
             return False
-        if self.unit != other.unit:
+        if not units_are_equivalent(self.unit, other.unit):
             return False
         if self.description != other.description:
             return False
@@ -353,7 +382,13 @@ class TargetInfo:
         self.is_scalar = state["is_scalar"]
         self.is_cartesian = state["is_cartesian"]
         self.is_spherical = state["is_spherical"]
-        self.is_atomic_basis = state.get("is_atomic_basis", False)
+        # Recompute if missing (states pickled before the flag existed), mirroring
+        # the logic of _check_layout.
+        self.is_atomic_basis = state.get(
+            "is_atomic_basis",
+            self.is_spherical
+            and any(name.endswith("atom_type") for name in self.layout.keys.names),
+        )
 
         self.quantity = state["quantity"]
         self.unit = state["unit"]
@@ -474,6 +509,16 @@ def _get_scalar_target_info(target_name: str, target: DictConfig) -> TargetInfo:
     sample_names = ["system"]
     if target["sample_kind"] == "atom":
         sample_names.append("atom")
+    if target["sample_kind"] == "atom_pair":
+        sample_names.extend(
+            [
+                "first_atom",
+                "second_atom",
+                "cell_shift_a",
+                "cell_shift_b",
+                "cell_shift_c",
+            ]
+        )
 
     block = TensorBlock(
         # float64: otherwise metatensor can't serialize
@@ -508,6 +553,16 @@ def _get_cartesian_target_info(target_name: str, target: DictConfig) -> TargetIn
     sample_names = ["system"]
     if target["sample_kind"] == "atom":
         sample_names.append("atom")
+    if target["sample_kind"] == "atom_pair":
+        sample_names.extend(
+            [
+                "first_atom",
+                "second_atom",
+                "cell_shift_a",
+                "cell_shift_b",
+                "cell_shift_c",
+            ]
+        )
 
     cartesian_key = next(iter(target["type"]))
 
@@ -559,14 +614,26 @@ def _get_spherical_target_info(target_name: str, target: DictConfig) -> TargetIn
     sample_names = ["system"]
     if target["sample_kind"] == "atom":
         sample_names.append("atom")
+    if target["sample_kind"] == "atom_pair":
+        sample_names.extend(
+            [
+                "first_atom",
+                "second_atom",
+                "cell_shift_a",
+                "cell_shift_b",
+                "cell_shift_c",
+            ]
+        )
 
     irreps = target["type"]["spherical"]["irreps"]
+    if isinstance(irreps, (ListConfig, DictConfig)):
+        irreps = OmegaConf.to_container(irreps)
     product = target["type"]["spherical"].get("product", None)
 
     keys = []
     blocks = []
 
-    is_atomic_basis = isinstance(irreps, (dict, DictConfig))
+    is_atomic_basis = isinstance(irreps, dict)
 
     # Define the names of the keys in the tensormap
     if product in [None, "coupled"]:
@@ -580,11 +647,57 @@ def _get_spherical_target_info(target_name: str, target: DictConfig) -> TargetIn
         )
 
     if is_atomic_basis:
-        keys_names.append("atom_type")
+        if target["sample_kind"] == "atom":
+            keys_names.append("atom_type")
+        elif target["sample_kind"] == "atom_pair":
+            keys_names.extend(["first_atom_type", "second_atom_type"])
 
+    # Find out if we have two sets of irreps for each atom type (if it is an
+    # atomic basis) or globally (if it is not an atomic basis).
+    has_two_irreps = False
+    if is_atomic_basis:
+        irreps_2 = irreps.copy()
+        for atom_type, atom_irreps in irreps.items():
+            if len(atom_irreps) > 0 and isinstance(atom_irreps[0], (list, ListConfig)):
+                if product is None:
+                    raise ValueError(
+                        f"Two sets of irreps were provided for atom type "
+                        f"{atom_type}, but no 'product' is specified."
+                    )
+                has_two_irreps = True
+                irreps_2[atom_type] = atom_irreps[1]
+                irreps[atom_type] = atom_irreps[0]
+    else:
+        irreps_2 = irreps.copy()
+        if len(irreps) > 0 and isinstance(irreps[0], (list, ListConfig)):
+            if product is None:
+                raise ValueError(
+                    "Two sets of irreps were provided, but no 'product' is specified."
+                )
+            has_two_irreps = True
+            irreps_2 = irreps[1]
+            irreps = irreps[0]
+
+    if product is None:
+        irreps_2 = None
+
+    # Self-coupling products (the irreps are coupled with themselves) drop the
+    # o3_sigma == -1 blocks, which vanish by antisymmetry. This holds for both
+    # "system" and "atom" sample kinds when there is only one set of irreps,
+    # which will self-couple. If there are two sets of irreps, we cannot
+    # assume that the o3_sigma == -1 blocks vanish. Atom pairs bring one irrep
+    # from each atom, so we cannot assume that the o3_sigma == -1 blocks
+    # vanish either.
+    symmetric_product = has_two_irreps or target["sample_kind"] != "atom_pair"
     # Build the tensormap blocks, and store their corresponding keys.
     if not is_atomic_basis:
-        irreps_iter, properties = _get_spherical_irreps_iter(irreps, target, product)
+        irreps_iter, properties = _get_spherical_irreps_iter(
+            irreps,
+            target,
+            product,
+            symmetric_product=symmetric_product,
+            irreps_2=irreps_2,
+        )
 
         for irrep, props in zip(irreps_iter, properties, strict=True):
             block = _build_spherical_target_block(
@@ -597,13 +710,17 @@ def _get_spherical_target_info(target_name: str, target: DictConfig) -> TargetIn
 
             keys.append([*lambdas, *sigmas])
             blocks.append(block)
-    else:
+    elif target["sample_kind"] == "atom":
         # Loop over atomic types
         for atom_type, atom_irreps in irreps.items():
             # For each atomic type, essentially do the same as for the case with
             # no types. We simply have an extra key corresponding to the atomic type.
             irreps_iter, properties = _get_spherical_irreps_iter(
-                atom_irreps, target, product=product
+                atom_irreps,
+                target,
+                product=product,
+                symmetric_product=symmetric_product,
+                irreps_2=irreps_2[atom_type] if irreps_2 is not None else None,
             )
 
             for irrep, props in zip(irreps_iter, properties, strict=True):
@@ -615,6 +732,33 @@ def _get_spherical_target_info(target_name: str, target: DictConfig) -> TargetIn
                 )
                 _, lambdas, sigmas = torch.tensor(irrep).T
                 keys.append([*lambdas, *sigmas, atom_type])
+                blocks.append(block)
+    elif target["sample_kind"] == "atom_pair":
+        # Loop over pairs of atomic types.
+        atom_type_pairs = list(itertools.product(irreps.keys(), repeat=2))
+        for first_atom_type, second_atom_type in atom_type_pairs:
+            first_irreps = irreps[first_atom_type]
+            if irreps_2 is None:
+                second_irreps = irreps[first_atom_type]
+            else:
+                second_irreps = irreps_2[second_atom_type]
+            irreps_iter, properties = _get_spherical_irreps_iter(
+                first_irreps,
+                target,
+                product=product,
+                symmetric_product=symmetric_product,
+                irreps_2=second_irreps,
+            )
+
+            for irrep, props in zip(irreps_iter, properties, strict=True):
+                block = _build_spherical_target_block(
+                    sample_names=sample_names,
+                    target_name=target_name,
+                    irreps=irrep,
+                    properties=props,
+                )
+                _, lambdas, sigmas = torch.tensor(irrep).T
+                keys.append([*lambdas, *sigmas, first_atom_type, second_atom_type])
                 blocks.append(block)
 
     layout = TensorMap(
@@ -712,11 +856,17 @@ def _get_spherical_irreps_iter(
     irreps: list[dict],
     target: dict,
     product: Optional[Literal["cartesian", "coupled"]] = None,
-) -> tuple[list[list[tuple[int, int, int]]], list[Labels]]:
+    symmetric_product: bool = False,
+    irreps_2: Optional[list[dict]] = None,
+) -> tuple[list[list[tuple[int, int, int]]], list[Optional[Labels]]]:
     if product not in [None, "cartesian", "coupled"]:
         raise ValueError(
             f"Product '{product}' is not supported. Supported products are"
             " 'cartesian' and 'coupled'."
+        )
+    if product is None and irreps_2 is not None:
+        raise ValueError(
+            "The 'irreps_2' argument should only be provided if 'product' is not None."
         )
 
     irreps_iter = [
@@ -730,10 +880,23 @@ def _get_spherical_irreps_iter(
         for irrep in irreps
     ]
     if product in ["cartesian", "coupled"]:
+        if irreps_2 is None:
+            irreps_2 = irreps
+        irreps_2_iter = [
+            [
+                (
+                    irrep.get("num", 1) * target["num_subtargets"],
+                    irrep["o3_lambda"],
+                    irrep["o3_sigma"],
+                )
+            ]
+            for irrep in irreps_2
+        ]
         irreps_iter = [
             i_irrep + j_irrep
-            for i_irrep, j_irrep in itertools.product(irreps_iter, repeat=2)
+            for i_irrep, j_irrep in itertools.product(irreps_iter, irreps_2_iter)
         ]
+    properties: list[Optional[Labels]]
     if product == "coupled":
         coupled_blocks: dict[tuple[int, int], int] = defaultdict(int)
         coupled_properties = defaultdict(list)
@@ -748,7 +911,7 @@ def _get_spherical_irreps_iter(
                 # add an input to specify if the target has this property.
                 # For per-pair targets (not introduced yet), this will not be
                 # the case.
-                if sig == -1:
+                if symmetric_product and sig == -1:
                     continue
 
                 coupled_blocks[(lam, sig)] += num1 * num2
@@ -789,6 +952,33 @@ def is_auxiliary_output(name: str) -> bool:
         or name.startswith("mtt::aux::")
     )
     return is_auxiliary
+
+
+def get_features_info(
+    num_features: int, sample_kind: str = "atom", description: str = ""
+) -> TargetInfo:
+    """
+    Get the info of features without components, such as last-layer features shared
+    by all the blocks of their target: a single block with ``num_features``
+    properties named ``"feature"``.
+
+    :param num_features: The number of features.
+    :param sample_kind: Whether the features are per ``"atom"`` or per ``"system"``.
+    :param description: A description of the features.
+
+    :return: The info of the features.
+    """
+    return get_generic_target_info(
+        "feature",
+        {
+            "quantity": "",
+            "unit": "",
+            "type": "scalar",
+            "num_subtargets": num_features,
+            "sample_kind": sample_kind,
+            "description": description,
+        },
+    )
 
 
 # metatomic 0.1.12 auto-injects deprecated output names back for backward compatability
